@@ -410,10 +410,24 @@ function termModal() {
    <div class="row" style="justify-content:flex-end;margin-top:12px"><button class="btn pri" id="mClose">Fechar</button></div></div></div>`;
   $('#mClose').onclick = () => { layer.innerHTML = ''; };
 }
-async function saveFile(name, blob) {
-  const dl = window.claude && claude.use ? await claude.use('downloads') : null;
-  if (dl) { try { await dl.save({filename: name, data: blob}); return true; } catch (e) { toast('O download foi cancelado ou bloqueado.'); return false; } }
-  const a = document.createElement('a'); a.href = URL.createObjectURL(blob); a.download = name; document.body.appendChild(a); a.click(); a.remove(); return true;
+function saveFile(name, blob) {
+  // celular e app na tela de início não baixam arquivos gerados depois de uma espera: mostra uma janela com botões de toque novo
+  return new Promise(res => {
+    const url = URL.createObjectURL(blob), type = blob.type || (name.endsWith('.pdf') ? 'application/pdf' : name.endsWith('.zip') ? 'application/zip' : 'application/octet-stream');
+    let file = null; try { file = new File([blob], name, {type}); } catch (e) {}
+    const canShare = !!(file && navigator.canShare && navigator.canShare({files: [file]}));
+    const isPdf = type === 'application/pdf';
+    layer.innerHTML = `<div class="modal"><div class="card"><h3 style="margin-top:0">Arquivo pronto</h3><p class="small muted" style="margin-top:0">${esc(name)} · ${(blob.size / 1048576).toFixed(1)} MB</p>
+      <div class="list">${canShare ? '<button class="btn pri" id="fShare">Compartilhar ou salvar (WhatsApp, Arquivos, Drive)</button>' : ''}
+      ${isPdf ? '<button class="btn' + (canShare ? '' : ' pri') + '" id="fOpen">Abrir o PDF</button>' : ''}
+      <button class="btn" id="fDown">Baixar no aparelho</button><button class="btn" id="fClose">Fechar</button></div>
+      <p class="small muted" style="margin-bottom:0">No iPhone, use "Compartilhar ou salvar" e escolha "Salvar em Arquivos" ou o WhatsApp.</p></div></div>`;
+    const done = ok => { layer.innerHTML = ''; setTimeout(() => URL.revokeObjectURL(url), 60000); res(ok); };
+    if ($('#fShare')) $('#fShare').onclick = async () => { try { await navigator.share({files: [file], title: name}); done(true); } catch (e) { if (e && e.name !== 'AbortError') toast('Não foi possível compartilhar. Tente "Abrir" ou "Baixar".'); } };
+    if ($('#fOpen')) $('#fOpen').onclick = () => { const w = window.open(url, '_blank'); if (!w) location.href = url; done(true); };
+    $('#fDown').onclick = () => { const a = document.createElement('a'); a.href = url; a.download = name; document.body.appendChild(a); a.click(); a.remove(); done(true); };
+    $('#fClose').onclick = () => done(false);
+  });
 }
 const safeName = n => String(n).replace(/[^\p{L}\p{N}]+/gu, '_');
 function anonymize(ctx, img, viewId, vd) {

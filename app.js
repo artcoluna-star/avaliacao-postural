@@ -532,7 +532,7 @@ function screenPatient(pac) {
   app.innerHTML = `<section class="card" style="max-width:760px;margin:0 auto"><h1>${pac ? 'Editar paciente' : 'Novo paciente'}</h1>
    <form id="pf" class="form">
     <label class="f" style="grid-column:1/-1">Nome completo<input name="nome" required value="${esc(p.nome)}" autocomplete="off"></label>
-    <label class="f">Data de nascimento<input name="nasc" type="date" value="${esc(p.nasc)}"></label>
+    <label class="f">Data de nascimento<input name="nasc" type="text" inputmode="numeric" placeholder="dd/mm/aaaa" maxlength="10" autocomplete="off" value="${esc(fmtDate(p.nasc))}"></label>
     <label class="f">Sexo<select name="sexo"><option value="">Não informado</option><option ${p.sexo === 'F' ? 'selected' : ''} value="F">Feminino</option><option ${p.sexo === 'M' ? 'selected' : ''} value="M">Masculino</option></select></label>
     <label class="f">Altura (cm)<input name="altura" type="number" inputmode="decimal" min="80" max="230" required value="${esc(p.altura)}"></label>
     <label class="f">Peso (kg)<input name="peso" type="number" inputmode="decimal" min="20" max="300" value="${esc(p.peso)}"></label>
@@ -546,8 +546,16 @@ function screenPatient(pac) {
    </form></section>`;
 
   $('#pCancel').onclick = () => pac ? screenPatientDetail(pac) : screenHome();
+  const nascEl = $('#pf').nasc;
+  nascEl.oninput = () => { const v = nascEl.value.replace(/\D/g, '').slice(0, 8); nascEl.value = v.length > 4 ? `${v.slice(0, 2)}/${v.slice(2, 4)}/${v.slice(4)}` : v.length > 2 ? `${v.slice(0, 2)}/${v.slice(2)}` : v; nascEl.setCustomValidity(''); };
   $('#pf').onsubmit = async e => {
     e.preventDefault(); const fd = new FormData(e.target);
+    const nv = String(fd.get('nasc') || '').trim();
+    if (nv) {
+      const m = nv.match(/^(\d{2})\/(\d{2})\/(\d{4})$/), dt = m && new Date(+m[3], +m[2] - 1, +m[1]);
+      if (!m || dt.getDate() !== +m[1] || dt.getMonth() !== +m[2] - 1 || +m[3] < 1900 || dt > new Date()) { toast('Data de nascimento inválida. Use dd/mm/aaaa.'); e.target.nasc.focus(); return; }
+      fd.set('nasc', `${m[3]}-${m[2]}-${m[1]}`);
+    }
     for (const k of ['nome', 'nasc', 'sexo', 'altura', 'peso', 'obs']) p[k] = String(fd.get(k) || '').trim();
     let novoTermo = false;
     if (!consentValid(p)) {

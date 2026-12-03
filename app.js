@@ -442,6 +442,60 @@ function anonymize(ctx, img, viewId, vd) {
   ctx.save(); ctx.beginPath(); ctx.ellipse(c.x, c.y, rx, ry, 0, 0, 7); ctx.clip(); ctx.imageSmoothingEnabled = false;
   ctx.drawImage(tmp, 0, 0, tmp.width, tmp.height, sx, sy, sw, sh); ctx.restore();
 }
+const LIM = {db: 500 * 1048576, fotos: 1024 * 1048576};
+async function getUso() { const r = await sb.rpc('uso_espaco'); if (r.error || !r.data) return null; return r.data; }
+async function showUso() {
+  const el = $('#uso'); if (!el) return;
+  const u = await getUso(); if (!el.isConnected) return;
+  if (!u) { el.innerHTML = '<p class="small muted">Não foi possível calcular o espaço agora.</p>'; return; }
+  const bar = (lbl, v, lim, extra) => { const p = Math.min(100, Math.round(100 * v / lim)), c = p >= 80 ? 'var(--red)' : p >= 60 ? 'var(--amb)' : 'var(--ok)';
+    return `<div style="margin:8px 0"><div class="row" style="justify-content:space-between"><span class="small">${lbl}</span><b class="small">${p}%</b></div><div class="bar"><i style="width:${p}%;background:${c}"></i></div><span class="small muted">${(v / 1048576).toFixed(0)} MB de ${(lim / 1048576).toFixed(0)} MB${extra || ''}</span></div>`; };
+  const pf = u.fotos / LIM.fotos, pd = u.db / LIM.db;
+  el.innerHTML = bar('Fotos', u.fotos, LIM.fotos, ` · ${u.nfotos} fotos`) + bar('Banco de dados', u.db, LIM.db) +
+    (pf >= .8 || pd >= .8 ? '<p class="note small" style="color:var(--red)">O espaço passou de 80%. Arquive as avaliações antigas abaixo para liberar espaço.</p>' : '');
+}
+async function arquivar(meses) {
+  const btn = $('#arqBtn'), st = $('#arqSt'); btn.disabled = true; st.textContent = 'Procurando avaliações…';
+  const lim = new Date(); lim.setMonth(lim.getMonth() - meses);
+  const corte = lim.getFullYear() + '-' + String(lim.getMonth() + 1).padStart(2, '0') + '-' + String(lim.getDate()).padStart(2, '0');
+  const pacs = Object.fromEntries((await S.list('pac')).map(p => [p.id, p]));
+  let evs = (await S.list('ava')).filter(e => (meses === 0 || e.data < corte) && VIEWS.some(v => e.views[v.id] && !e.views[v.id].arquivada)).sort((a, b) => a.data.localeCompare(b.data));
+  if (!evs.length) { st.textContent = 'Nenhuma avaliação com fotos nesse período.'; btn.disabled = false; return; }
+  const total = evs.length; evs = evs.slice(0, 80);
+  const zip = new JSZip(), feitos = [];
+  let n = 0;
+  for (const e of evs) {
+    const p = pacs[e.pacId] || {nome: 'Paciente', altura: e.altura, peso: e.peso}, pp = {...p, altura: e.altura || p.altura, peso: e.peso || p.peso};
+    const pasta = `${safeName(p.nome)}/${e.data}_${e.id}/`, views = [];
+    st.textContent = `Preparando avaliação ${++n} de ${evs.length}…`;
+    for (const v of VIEWS) {
+      const vd = e.views[v.id]; if (!vd || vd.arquivada) continue;
+      const d = await S.get('img_' + e.id + '_' + v.id); if (!d) continue;
+      zip.file(pasta + v.id + '_original.jpg', d.d.split(',')[1], {base64: true});
+      try { const ann = await renderAnnotated(v.id, {...vd, img: d.d}, pp, 900, false); zip.file(pasta + v.id + '_marcada.jpg', ann.split(',')[1], {base64: true}); } catch (er) {}
+      views.push(v.id);
+    }
+    zip.file(pasta + 'avaliacao.json', JSON.stringify({paciente: p.nome, avaliacao: e}, null, 1));
+    if (views.length) feitos.push({e, views});
+  }
+  st.textContent = 'Compactando…';
+  const blob = await zip.generateAsync({type: 'blob'});
+  const nome = `Arquivo_Fotos_ate_${evs[evs.length - 1].data}_${today()}.zip`;
+  const ok = await saveFile(nome, blob);
+  if (!ok) { st.textContent = 'Pacote não salvo. Nada foi apagado.'; btn.disabled = false; return; }
+  const conf = await confirmBox(`Confirme que o arquivo ${nome} foi salvo no Google Drive da clínica. Depois disso, as fotos de ${feitos.length} avaliação(ões) serão removidas do app para liberar espaço. As medidas continuam no app.`, 'Já salvei, liberar espaço');
+  if (!conf) { st.textContent = 'Nada foi apagado. Gere o pacote de novo quando quiser.'; btn.disabled = false; return; }
+  n = 0;
+  for (const {e, views} of feitos) {
+    st.textContent = `Liberando espaço ${++n} de ${feitos.length}…`;
+    for (const v of views) { await S.del('img_' + e.id + '_' + v); e.views[v].arquivada = true; }
+    e.arquivadoEm = new Date().toISOString();
+    await S.set('ava_' + e.id, e);
+    log('Fotos da avaliação de ' + fmtDate(e.data) + ' arquivadas no Google Drive', e.pacId);
+  }
+  st.textContent = `Pronto: ${feitos.length} avaliação(ões) arquivadas.` + (total > evs.length ? ` Ainda há ${total - evs.length} no período: gere outro pacote.` : '');
+  btn.disabled = false; showUso();
+}
 async function lastBackup() { try { const c = await S.get('cfg_backup'); return c && c.em; } catch (e) { return null; } }
 async function backup() {
   const btn = $('#bkBtn'), st = $('#bkSt'); btn.disabled = true;
@@ -487,7 +541,12 @@ async function screenLgpd() {
     <div class="row"><button class="btn" id="lgTerm">Ver termo de consentimento</button></div>
     <h3 style="margin-top:18px">Cópia de segurança</h3>
     <p class="small muted" style="margin-top:0" id="bkInfo">Baixe um arquivo com todos os pacientes, avaliações e fotos e guarde na pasta da clínica no Google Drive. Recomendado uma vez por semana.</p>
-    <div class="row"><button class="btn pri" id="bkBtn">Baixar backup completo</button></div><p class="status" id="bkSt"></p></section>
+    <div class="row"><button class="btn pri" id="bkBtn">Baixar backup completo</button></div><p class="status" id="bkSt"></p>
+    <h3 style="margin-top:18px">Espaço usado</h3><div id="uso"><p class="small muted">Calculando…</p></div>
+    <h3 style="margin-top:18px">Arquivar avaliações antigas</h3>
+    <p class="small muted" style="margin-top:0">Gera um pacote com as fotos das avaliações antigas para guardar no Google Drive da clínica e libera o espaço no app. Medidas, escores, observações e o gráfico de evolução continuam no app.</p>
+    <div class="row"><label class="f" style="min-width:200px">Avaliações com mais de<select id="arqIdade"><option value="12">1 ano</option><option value="24" selected>2 anos</option><option value="6">6 meses</option><option value="0">Qualquer data (todas)</option></select></label></div>
+    <div class="row" style="margin-top:8px"><button class="btn" id="arqBtn">Gerar pacote para arquivar</button></div><p class="status" id="arqSt"></p></section>
    <section class="card"><h2>Dados da clínica no termo</h2>
     <form id="lgf" class="form">
      <label class="f" style="grid-column:1/-1">Encarregado de dados (DPO)<input name="enc" value="${esc(CFG.enc)}" placeholder="Nome do responsável"></label>
@@ -497,6 +556,8 @@ async function screenLgpd() {
      <div class="row" style="grid-column:1/-1"><button class="btn pri" type="submit">Salvar</button></div></form></section></div>`;
   $('#lgTerm').onclick = termModal;
   lastBackup().then(d => { if (d) $('#bkInfo').textContent += ' Último backup: ' + fmtDT(d) + '.'; });
+  showUso();
+  $('#arqBtn').onclick = () => arquivar(+$('#arqIdade').value).catch(e => { console.warn(e); $('#arqSt').textContent = 'Não foi possível gerar o pacote: ' + (e.message || 'erro'); $('#arqBtn').disabled = false; });
   $('#bkBtn').onclick = () => backup().catch(e => { console.warn(e); $('#bkSt').textContent = 'Não foi possível gerar o backup: ' + (e.message || 'erro'); $('#bkBtn').disabled = false; });
   $('#lgf').onsubmit = async e => {
     e.preventDefault(); const fd = new FormData(e.target);
@@ -526,6 +587,7 @@ async function screenHome() {
     <div class="list" id="pl" style="margin-top:12px"><p class="muted">Carregando…</p></div></section></div>`;
   $('#stInfo').textContent = `Conectada como ${S.equipe[S.me] || S.me}. Dados salvos no banco da clínica (servidor em São Paulo), visíveis apenas para a equipe.`;
   $('#hNew').onclick = () => screenPatient(null);
+  getUso().then(u => { if (u && (u.fotos / LIM.fotos >= .8 || u.db / LIM.db >= .8) && $('#stInfo')) { const p = document.createElement('p'); p.className = 'note small'; p.style.color = 'var(--red)'; p.innerHTML = 'O espaço do app passou de 80%. <a href="#" id="goArq">Arquivar avaliações antigas</a>'; $('#stInfo').after(p); $('#goArq').onclick = ev => { ev.preventDefault(); screenLgpd(); }; } }).catch(() => {});
   lastBackup().then(d => { if ((!d || Date.now() - new Date(d) > 7 * 864e5) && $('#stInfo')) { const p = document.createElement('p'); p.className = 'note small'; p.innerHTML = `${d ? 'Último backup há mais de 7 dias.' : 'Nenhum backup feito ainda.'} <a href="#" id="goBk">Fazer backup agora</a>`; $('#stInfo').after(p); $('#goBk').onclick = ev => { ev.preventDefault(); screenLgpd(); }; } });
   let pacs = [], evs = [];
   try { [pacs, evs] = await Promise.all([S.list('pac'), S.list('ava')]); } catch (e) { $('#pl').innerHTML = '<p class="muted">Não foi possível ler os dados salvos.</p>'; return; }
@@ -641,7 +703,7 @@ function evoChart(evs) {
 async function openEval(ev) {
   app.innerHTML = '<p class="muted">Abrindo avaliação…</p>';
   const e = JSON.parse(JSON.stringify(ev));
-  for (const v of VIEWS) if (e.views[v.id]) { try { const d = await S.get('img_' + e.id + '_' + v.id); if (d) e.views[v.id].img = d.d; } catch (er) {} }
+  for (const v of VIEWS) if (e.views[v.id]) { e.views[v.id].saved = true; if (e.views[v.id].arquivada) continue; try { const d = await S.get('img_' + e.id + '_' + v.id); if (d) e.views[v.id].img = d.d; } catch (er) {} }
   state.ev = e; state.view = 'ant'; log('Avaliação de ' + fmtDate(e.data) + ' visualizada', e.pacId); screenResult();
 }
 
@@ -656,6 +718,7 @@ function screenEval() {
   for (const b of app.querySelectorAll('.tab')) b.onclick = () => { state.view = b.dataset.v; state.sel = null; screenEval(); };
   $('#toRes').onclick = () => { if (!Object.keys(ev.views).length) return toast('Adicione ao menos uma foto.'); screenResult(); };
   const vd = ev.views[state.view];
+  if (vd && !vd.img) { $('#stage').innerHTML = '<div class="drop"><p>A foto desta vista foi arquivada no Google Drive.<br>As medidas continuam salvas, mas os pontos não podem ser ajustados.</p></div>'; $('#side').innerHTML = metricsTable(compute(state.view, vd, pacOf(ev)).M); return; }
   if (!vd) drawDrop(); else drawEditor();
 }
 function silhouette(kind) {
@@ -783,7 +846,7 @@ async function screenCompare(pac, evs, idA, idB) {
    <div id="cOut"><p class="muted" style="margin-top:16px">Carregando as avaliações…</p></div>`;
   $('#cBack').onclick = () => screenPatientDetail(pac);
   $('#cA').onchange = $('#cB').onchange = () => screenCompare(pac, evs, $('#cA').value, $('#cB').value);
-  const load = async ev => { const e = JSON.parse(JSON.stringify(ev)); for (const v of VIEWS) if (e.views[v.id]) { try { const d = await S.get('img_' + e.id + '_' + v.id); if (d) e.views[v.id].img = d.d; } catch (er) {} } return e; };
+  const load = async ev => { const e = JSON.parse(JSON.stringify(ev)); for (const v of VIEWS) if (e.views[v.id] && !e.views[v.id].arquivada) { try { const d = await S.get('img_' + e.id + '_' + v.id); if (d) e.views[v.id].img = d.d; } catch (er) {} } return e; };
   const [A, B] = await Promise.all([load(evs.find(e => e.id === idA)), load(evs.find(e => e.id === idB))]);
   const pA = {...pac, altura: A.altura || pac.altura, peso: A.peso || pac.peso}, pB = {...pac, altura: B.altura || pac.altura, peso: B.peso || pac.peso};
   const sA = summarize(A, pA), sB = summarize(B, pB);
@@ -816,9 +879,9 @@ async function screenCompare(pac, evs, idA, idB) {
   $('#cOut').innerHTML = html;
   for (const v of VIEWS) {
     if (A.views[v.id]?.img) renderAnnotated(v.id, A.views[v.id], pA, 600, A.ocultar !== false).then(u => { const i = $('#ca_' + v.id); if (i) i.src = u; });
-    else { const i = $('#ca_' + v.id); if (i) i.replaceWith(Object.assign(document.createElement('p'), {className: 'small muted', textContent: 'Sem foto nesta vista.'})); }
+    else { const i = $('#ca_' + v.id); if (i) i.replaceWith(Object.assign(document.createElement('p'), {className: 'small muted', textContent: 'Sem foto nesta vista (ou foto arquivada).'})); }
     if (B.views[v.id]?.img) renderAnnotated(v.id, B.views[v.id], pB, 600, B.ocultar !== false).then(u => { const i = $('#cb_' + v.id); if (i) i.src = u; });
-    else { const i = $('#cb_' + v.id); if (i) i.replaceWith(Object.assign(document.createElement('p'), {className: 'small muted', textContent: 'Sem foto nesta vista.'})); }
+    else { const i = $('#cb_' + v.id); if (i) i.replaceWith(Object.assign(document.createElement('p'), {className: 'small muted', textContent: 'Sem foto nesta vista (ou foto arquivada).'})); }
   }
 }
 
@@ -910,7 +973,7 @@ async function makeComparePdf(pac, A, B, sA, sB, pA, pB) {
       const iw = 86, ih = 118; y += 4;
       const put = async (ev, pp, x, lbl) => {
         doc.setFontSize(9); doc.setTextColor(...MU); doc.text(lbl, x, y + 4); doc.setTextColor(...INK);
-        const vd = ev.views[v.id]; if (!vd || !vd.img) { doc.text('Sem foto nesta vista', x, y + 14); return; }
+        const vd = ev.views[v.id]; if (!vd || !vd.img) { doc.text('Sem foto (ou arquivada)', x, y + 14); return; }
         const url = await renderAnnotated(v.id, vd, pp, 800, ev.ocultar !== false);
         let w = iw, h = iw * vd.h / vd.w; if (h > ih) { h = ih; w = ih * vd.w / vd.h; }
         doc.addImage(url, 'JPEG', x + (iw - w) / 2, y + 6, w, h);
@@ -978,7 +1041,7 @@ async function screenResult() {
   const vr = $('#vr'); let html = '';
   for (const v of VIEWS) if (sum.res[v.id]) html += `<section class="card" style="margin-top:16px"><h2>${v.name}</h2><div class="vres"><img id="im_${v.id}" alt="Foto ${v.name} com marcações"><div>${metricsTable(sum.res[v.id].M)}${sum.res[v.id].extra ? headBox(sum.res[v.id].extra) : ''}</div></div></section>`;
   vr.innerHTML = html;
-  const paint = () => { for (const v of VIEWS) if (sum.res[v.id]) renderAnnotated(v.id, ev.views[v.id], pac, 720, ev.ocultar !== false).then(u => { const i = $('#im_' + v.id); if (i) i.src = u; }); };
+  const paint = () => { for (const v of VIEWS) if (sum.res[v.id] && !ev.views[v.id].img) { const i = $('#im_' + v.id); if (i) i.replaceWith(Object.assign(document.createElement('p'), {className: 'note small', textContent: 'Foto arquivada no Google Drive. As medidas continuam disponíveis.'})); } else if (sum.res[v.id]) renderAnnotated(v.id, ev.views[v.id], pac, 720, ev.ocultar !== false).then(u => { const i = $('#im_' + v.id); if (i) i.src = u; }); };
   paint();
   $('#anon').onchange = e => { ev.ocultar = e.target.checked; state.dirty = true; paint(); };
   if (state.dirty) saveEval(false);
@@ -1021,12 +1084,13 @@ async function saveEval(manual) {
   if (saving) return; saving = true;
   const ev = state.ev, pac = pacOf(ev), sum = summarize(ev, pac);
   const doc = {t: 'ava', id: ev.id, pacId: ev.pacId, data: ev.data, altura: ev.altura, peso: ev.peso, notas: ev.notas || '', ocultar: ev.ocultar !== false, views: {},
+    ...(ev.arquivadoEm ? {arquivadoEm: ev.arquivadoEm} : {}),
     sum: {score: sum.score, regs: sum.regs, headKg: sum.headKg != null ? Math.round(sum.headKg * 10) / 10 : null, cva: sum.cva != null ? Math.round(sum.cva * 10) / 10 : null}};
   try {
     for (const v of VIEWS) {
       const vd = ev.views[v.id]; if (!vd) { await S.del('img_' + ev.id + '_' + v.id).catch(() => {}); continue; }
-      doc.views[v.id] = {w: vd.w, h: vd.h, face: vd.face || 0, auto: !!vd.auto, pts: vd.pts};
-      if (!vd.saved) { const small = await compress(vd.img); await S.set('img_' + ev.id + '_' + v.id, {t: 'img', d: small}); vd.saved = true; }
+      doc.views[v.id] = {w: vd.w, h: vd.h, face: vd.face || 0, auto: !!vd.auto, pts: vd.pts, ...(vd.arquivada ? {arquivada: true} : {})};
+      if (!vd.saved && vd.img) { const small = await compress(vd.img); await S.set('img_' + ev.id + '_' + v.id, {t: 'img', d: small}); vd.saved = true; }
     }
     await S.set('ava_' + ev.id, doc);
     log('Avaliação de ' + fmtDate(ev.data) + ' salva', ev.pacId);
@@ -1131,9 +1195,9 @@ async function makePdf(sum, prev) {
     for (let i = 0; i < vs.length; i++) {
       if (i % 2 === 0) { doc.addPage(); header('Avaliação Postural · ' + P.nome); footer(); }
       const v = vs[i], top = i % 2 === 0 ? 28 : 158, vd = ev.views[v.id];
-      const url = await renderAnnotated(v.id, vd, pac, 900, ev.ocultar !== false);
       const ih = 116, iw = Math.min(70, ih * vd.w / vd.h);
-      doc.addImage(url, 'JPEG', M, top, iw, iw * vd.h / vd.w > ih ? ih : iw * vd.h / vd.w);
+      if (vd.img) { const url = await renderAnnotated(v.id, vd, pac, 900, ev.ocultar !== false); doc.addImage(url, 'JPEG', M, top, iw, iw * vd.h / vd.w > ih ? ih : iw * vd.h / vd.w); }
+      else { doc.setFontSize(9); doc.setTextColor(...MU); doc.text(doc.splitTextToSize('Foto arquivada no Google Drive da clínica.', iw), M, top + 10); doc.setTextColor(...INK); }
       const tx = M + iw + 6, tw = W - M - tx;
       doc.setFont('helvetica', 'bold'); doc.setFontSize(13); doc.text(v.name, tx, top + 5);
       let ty = top + 12; doc.setFontSize(8.5);

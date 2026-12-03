@@ -600,7 +600,8 @@ async function screenPatientDetail(pac) {
   }).catch(() => { const el = $('#logs'); if (el) el.textContent = 'Não foi possível ler o registro.'; });
   let evs = [];
   try { evs = (await S.list('ava')).filter(e => e.pacId === pac.id).sort((a, b) => a.data.localeCompare(b.data)); } catch (e) {}
-  $('#evo').innerHTML = evs.length > 1 ? evoChart(evs) : '<p class="small muted">O gráfico de evolução aparece a partir da segunda avaliação.</p>';
+  $('#evo').innerHTML = evs.length > 1 ? evoChart(evs) + '<div class="row" style="margin-top:8px"><button class="btn pri" id="dCmp">Comparar avaliações</button></div>' : '<p class="small muted">O gráfico de evolução e a comparação aparecem a partir da segunda avaliação. Para reavaliar, use Nova avaliação.</p>';
+  if ($('#dCmp')) $('#dCmp').onclick = () => screenCompare(pac, evs);
   $('#el').innerHTML = evs.length ? evs.slice().reverse().map(e => { const [c, col] = scoreClass(e.sum?.score);
     return `<div class="item" style="cursor:default"><span style="flex:1"><b>${esc(fmtDate(e.data))}</b><span class="small muted">${esc(c)}${e.sum?.headKg ? ' · cabeça ' + f1(e.sum.headKg) + ' kg' : ''}${e.sum?.cva ? ' · CVA ' + f1(e.sum.cva) + '°' : ''}</span></span>
      <span class="pill" style="color:${col}">${e.sum?.score ?? '–'} pts</span><button class="btn" data-open="${esc(e.id)}">Abrir</button><button class="btn red" data-del="${esc(e.id)}" aria-label="Excluir avaliação">Excluir</button></div>`; }).join('')
@@ -757,6 +758,54 @@ function headBox(e) {
   return `<div class="note" style="margin-top:12px"><b>Carga na cervical</b><br>Modelo angular (Hansraj): <b>${f1(e.kg)} kg</b> (flexão equivalente de ${f1(e.flex)}°)<br>Modelo por translação (Kapandji): ${f1(e.kap)} kg<br>Torque estimado em C7: ${f1(e.torque)} N·m</div>`;
 }
 
+/* ---------- comparação de avaliações ---------- */
+async function screenCompare(pac, evs, idA, idB) {
+  evs = evs.slice().sort((a, b) => a.data.localeCompare(b.data));
+  idA = idA || evs[0].id; idB = idB || evs[evs.length - 1].id;
+  const opt = sel => evs.map(e => `<option value="${esc(e.id)}" ${e.id === sel ? 'selected' : ''}>${esc(fmtDate(e.data))}${e.sum?.score != null ? ' · ' + esc(e.sum.score) + ' pts' : ''}</option>`).join('');
+  app.innerHTML = `<div class="row" style="justify-content:space-between;margin-bottom:12px"><div><h1 style="margin:0">${esc(pac.nome)}</h1><span class="muted">Comparação de avaliações</span></div>
+   <button class="btn" id="cBack">Voltar ao paciente</button></div>
+   <section class="card"><div class="form"><label class="f">Antes<select id="cA">${opt(idA)}</select></label><label class="f">Depois<select id="cB">${opt(idB)}</select></label></div></section>
+   <div id="cOut"><p class="muted" style="margin-top:16px">Carregando as avaliações…</p></div>`;
+  $('#cBack').onclick = () => screenPatientDetail(pac);
+  $('#cA').onchange = $('#cB').onchange = () => screenCompare(pac, evs, $('#cA').value, $('#cB').value);
+  const load = async ev => { const e = JSON.parse(JSON.stringify(ev)); for (const v of VIEWS) if (e.views[v.id]) { try { const d = await S.get('img_' + e.id + '_' + v.id); if (d) e.views[v.id].img = d.d; } catch (er) {} } return e; };
+  const [A, B] = await Promise.all([load(evs.find(e => e.id === idA)), load(evs.find(e => e.id === idB))]);
+  const pA = {...pac, altura: A.altura || pac.altura, peso: A.peso || pac.peso}, pB = {...pac, altura: B.altura || pac.altura, peso: B.peso || pac.peso};
+  const sA = summarize(A, pA), sB = summarize(B, pB);
+  log(`Comparação ${fmtDate(A.data)} x ${fmtDate(B.data)} visualizada`, pac.id);
+  const dEl = (a, b, unit, upGood, dec = 1) => {
+    if (a == null || b == null) return '<span class="muted">–</span>';
+    const d = b - a, eq = Math.abs(d) < (dec ? 0.05 : 0.5), good = upGood ? d > 0 : d < 0;
+    return eq ? `<b style="color:var(--mute)">0${unit}</b>` : `<b style="color:${good ? 'var(--ok)' : 'var(--red)'}">${d > 0 ? '+' : ''}${dec ? f1(d) : f0(d)}${unit}</b>`;
+  };
+  const big = (lbl, a, b, unit, upGood, dec = 1) => `<div class="card"><h3>${lbl}</h3><div class="row" style="gap:18px;align-items:baseline"><span class="muted">${a == null ? '–' : (dec ? f1(a) : f0(a)) + unit}</span><span aria-hidden="true">→</span><span class="big" style="font-size:clamp(32px,6vw,48px)">${b == null ? '–' : (dec ? f1(b) : f0(b)) + unit}</span></div><p style="margin:.4em 0 0">${dEl(a, b, unit, upGood, dec)}</p></div>`;
+  let html = `<section class="hero" style="margin-top:16px">${big('Escore postural', sA.score, sB.score, ' pts', true, 0)}${big('Peso efetivo da cabeça', sA.headKg, sB.headKg, ' kg', false)}${big('CVA médio', sA.cva, sB.cva, '°', true)}</section>
+   <section class="card" style="margin-top:16px"><h3>Por região</h3>${Object.entries(REG).map(([k, n]) => { const a = sA.regs[k], b = sB.regs[k];
+     return `<div style="margin:12px 0"><div class="row" style="justify-content:space-between"><span class="small">${n}</span><span class="small">${a ?? '–'} → <b>${b ?? '–'}</b> ${dEl(a, b, '', true, 0)}</span></div>
+      <div class="bar" style="margin-top:4px;opacity:.55"><i style="width:${a ?? 0}%;background:${scoreClass(a)[1]}"></i></div><div class="bar" style="margin-top:3px"><i style="width:${b ?? 0}%;background:${scoreClass(b)[1]}"></i></div></div>`; }).join('')}
+     <p class="small muted" style="margin:0">Barra clara: antes. Barra forte: depois.</p></section>`;
+  for (const v of VIEWS) {
+    if (!sA.res[v.id] && !sB.res[v.id]) continue;
+    const mA = sA.res[v.id]?.M || [], mB = sB.res[v.id]?.M || [], ids = [...new Set([...mA, ...mB].map(m => m.id))];
+    const rows = ids.map(id => { const a = mA.find(m => m.id === id), b = mB.find(m => m.id === id), lab = (a || b).label, unit = (a || b).unit;
+      const upGood = id === 'cva';
+      return `<tr><td>${esc(lab)}</td><td class="n">${a ? f1(a.val) + ' ' + esc(unit) : '–'}${a ? ` <span class="sev s${a.s}">${SEVTXT[a.s]}</span>` : ''}</td><td class="n">${b ? f1(b.val) + ' ' + esc(unit) : '–'}${b ? ` <span class="sev s${b.s}">${SEVTXT[b.s]}</span>` : ''}</td><td class="n">${a && b ? dEl(a.val, b.val, '', upGood) : '–'}</td></tr>`; }).join('');
+    html += `<section class="card" style="margin-top:16px"><h2>${v.name}</h2>
+     <div class="grid2"><figure style="margin:0"><figcaption class="small muted">Antes · ${esc(fmtDate(A.data))}</figcaption><img id="ca_${v.id}" alt="${v.name} antes" style="width:100%;border-radius:10px;display:block;min-height:40px;background:var(--soft)"></figure>
+      <figure style="margin:0"><figcaption class="small muted">Depois · ${esc(fmtDate(B.data))}</figcaption><img id="cb_${v.id}" alt="${v.name} depois" style="width:100%;border-radius:10px;display:block;min-height:40px;background:var(--soft)"></figure></div>
+     <div class="scroll" style="margin-top:12px"><table><thead><tr><th>Medida</th><th style="text-align:right">Antes</th><th style="text-align:right">Depois</th><th style="text-align:right">Variação</th></tr></thead><tbody>${rows}</tbody></table></div></section>`;
+  }
+  html += `<p class="small muted" style="margin-top:12px">Verde indica melhora e vermelho piora. Para comparar com fidelidade, fotografe sempre na mesma distância, altura da câmera e posição dos pés.</p>`;
+  $('#cOut').innerHTML = html;
+  for (const v of VIEWS) {
+    if (A.views[v.id]?.img) renderAnnotated(v.id, A.views[v.id], pA, 600, A.ocultar !== false).then(u => { const i = $('#ca_' + v.id); if (i) i.src = u; });
+    else { const i = $('#ca_' + v.id); if (i) i.replaceWith(Object.assign(document.createElement('p'), {className: 'small muted', textContent: 'Sem foto nesta vista.'})); }
+    if (B.views[v.id]?.img) renderAnnotated(v.id, B.views[v.id], pB, 600, B.ocultar !== false).then(u => { const i = $('#cb_' + v.id); if (i) i.src = u; });
+    else { const i = $('#cb_' + v.id); if (i) i.replaceWith(Object.assign(document.createElement('p'), {className: 'small muted', textContent: 'Sem foto nesta vista.'})); }
+  }
+}
+
 /* ---------- resultado ---------- */
 async function screenResult() {
   const ev = state.ev, pac = pacOf(ev);
@@ -767,7 +816,7 @@ async function screenResult() {
   const lats = ['latD', 'latE'].filter(k => sum.res[k]);
   const mass = headMass(pac), kg = sum.headKg;
   app.innerHTML = `<div class="row" style="justify-content:space-between;margin-bottom:12px"><div><h1 style="margin:0">${esc(state.pac.nome)}</h1><span class="muted">Avaliação de ${esc(fmtDate(ev.data))}</span></div>
-   <div class="row"><button class="btn" id="rEdit">Ajustar pontos</button><button class="btn" id="rSave">Salvar</button><button class="btn pri" id="rPdf">Gerar PDF</button></div></div>
+   <div class="row">${prev ? '<button class="btn" id="rCmp">Comparar com anterior</button>' : ''}<button class="btn" id="rEdit">Ajustar pontos</button><button class="btn" id="rSave">Salvar</button><button class="btn pri" id="rPdf">Gerar PDF</button></div></div>
    <section class="hero">
     <div class="card"><h3>Escore postural</h3>${ring(sum.score, col)}<p style="text-align:center;margin:.4em 0 0;font-weight:700;color:${col}">${esc(cls)}</p>
      ${prev?.sum?.score != null && sum.score != null ? `<p class="small muted" style="text-align:center;margin:0">${delta(sum.score - prev.sum.score, ' pts', true)} em relação a ${esc(fmtDate(prev.data))}</p>` : ''}</div>
@@ -784,6 +833,7 @@ async function screenResult() {
   $('#notas').oninput = e => { ev.notas = e.target.value; state.dirty = true; };
   $('#rEdit').onclick = () => { state.view = VIEWS.find(v => ev.views[v.id])?.id || 'ant'; screenEval(); };
   $('#rSave').onclick = () => saveEval(true);
+  if ($('#rCmp')) $('#rCmp').onclick = async () => { if (state.dirty) await saveEval(false); const all = (await S.list('ava')).filter(e => e.pacId === ev.pacId); screenCompare(state.pac, all, prev.id, ev.id); };
   $('#rPdf').onclick = () => makePdf(sum, prev);
   const vr = $('#vr'); let html = '';
   for (const v of VIEWS) if (sum.res[v.id]) html += `<section class="card" style="margin-top:16px"><h2>${v.name}</h2><div class="vres"><img id="im_${v.id}" alt="Foto ${v.name} com marcações"><div>${metricsTable(sum.res[v.id].M)}${sum.res[v.id].extra ? headBox(sum.res[v.id].extra) : ''}</div></div></section>`;

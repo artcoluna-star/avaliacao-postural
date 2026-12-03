@@ -764,7 +764,7 @@ async function screenCompare(pac, evs, idA, idB) {
   idA = idA || evs[0].id; idB = idB || evs[evs.length - 1].id;
   const opt = sel => evs.map(e => `<option value="${esc(e.id)}" ${e.id === sel ? 'selected' : ''}>${esc(fmtDate(e.data))}${e.sum?.score != null ? ' · ' + esc(e.sum.score) + ' pts' : ''}</option>`).join('');
   app.innerHTML = `<div class="row" style="justify-content:space-between;margin-bottom:12px"><div><h1 style="margin:0">${esc(pac.nome)}</h1><span class="muted">Comparação de avaliações</span></div>
-   <button class="btn" id="cBack">Voltar ao paciente</button></div>
+   <div class="row"><button class="btn" id="cBack">Voltar ao paciente</button><button class="btn pri" id="cPdf" disabled>Gerar PDF da reavaliação</button></div></div>
    <section class="card"><div class="form"><label class="f">Antes<select id="cA">${opt(idA)}</select></label><label class="f">Depois<select id="cB">${opt(idB)}</select></label></div></section>
    <div id="cOut"><p class="muted" style="margin-top:16px">Carregando as avaliações…</p></div>`;
   $('#cBack').onclick = () => screenPatientDetail(pac);
@@ -774,6 +774,8 @@ async function screenCompare(pac, evs, idA, idB) {
   const pA = {...pac, altura: A.altura || pac.altura, peso: A.peso || pac.peso}, pB = {...pac, altura: B.altura || pac.altura, peso: B.peso || pac.peso};
   const sA = summarize(A, pA), sB = summarize(B, pB);
   log(`Comparação ${fmtDate(A.data)} x ${fmtDate(B.data)} visualizada`, pac.id);
+  if (A.id === B.id) { $('#cOut').innerHTML = '<p class="note" style="margin-top:16px">Escolha duas avaliações diferentes.</p>'; return; }
+  $('#cPdf').disabled = false; $('#cPdf').onclick = () => makeComparePdf(pac, A, B, sA, sB, pA, pB);
   const dEl = (a, b, unit, upGood, dec = 1) => {
     if (a == null || b == null) return '<span class="muted">–</span>';
     const d = b - a, eq = Math.abs(d) < (dec ? 0.05 : 0.5), good = upGood ? d > 0 : d < 0;
@@ -804,6 +806,130 @@ async function screenCompare(pac, evs, idA, idB) {
     if (B.views[v.id]?.img) renderAnnotated(v.id, B.views[v.id], pB, 600, B.ocultar !== false).then(u => { const i = $('#cb_' + v.id); if (i) i.src = u; });
     else { const i = $('#cb_' + v.id); if (i) i.replaceWith(Object.assign(document.createElement('p'), {className: 'small muted', textContent: 'Sem foto nesta vista.'})); }
   }
+}
+
+async function makeComparePdf(pac, A, B, sA, sB, pA, pB) {
+  const btn = $('#cPdf'); btn.disabled = true; btn.textContent = 'Gerando…';
+  try {
+    const {jsPDF} = await loadJsPdf();
+    const doc = new jsPDF({unit: 'mm', format: 'a4'});
+    const BL = [113, 147, 114], INK = [31, 42, 33], MU = [95, 107, 96], GD = [184, 149, 92], OK = [63, 127, 79], BAD = [193, 18, 31];
+    const SC = [[63, 127, 79], [183, 121, 31], [212, 84, 26], [193, 18, 31]];
+    const W = 210, M = 14;
+    const [logoB, seloM] = await Promise.all([imgData('logo_branca.png').then(x => x || imgData('assets/logo_branca.png')), imgData('selo_marca.png').then(x => x || imgData('assets/selo_marca.png'))]);
+    const header = t => {
+      doc.setFillColor(...BL); doc.rect(0, 0, W, 22, 'F'); doc.setFillColor(...GD); doc.rect(0, 22, W, 0.9, 'F');
+      if (logoB) doc.addImage(logoB, 'PNG', M, 4.2, 42, 42 * 181 / 560);
+      doc.setTextColor(255); doc.setFont('helvetica', 'normal'); doc.setFontSize(10); doc.text(t, W - M, 13.5, {align: 'right'}); doc.setTextColor(...INK);
+    };
+    const footer = () => {
+      doc.setFontSize(7); doc.setTextColor(...MU);
+      doc.text(`${CLINICA.razao} · CNPJ ${CLINICA.cnpj} · ${CLINICA.fone} · ${CLINICA.site}`, W / 2, 282, {align: 'center'});
+      doc.text(CLINICA.end, W / 2, 285.5, {align: 'center'});
+      doc.text('Documento confidencial com dados pessoais sensíveis de saúde, tratados conforme a LGPD (Lei 13.709/2018). Não compartilhe sem autorização do paciente.', W / 2, 290, {align: 'center'});
+      doc.setTextColor(...INK);
+    };
+    const num = (v, dec) => v == null ? '-' : dec ? f1(v) : f0(v);
+    const delta = (a, b, upGood, dec, unit = '') => {
+      if (a == null || b == null) return {t: '-', c: MU};
+      const d = b - a; if (Math.abs(d) < (dec ? 0.05 : 0.5)) return {t: '0' + unit, c: MU};
+      return {t: (d > 0 ? '+' : '') + (dec ? f1(d) : f0(d)) + unit, c: (upGood ? d > 0 : d < 0) ? OK : BAD};
+    };
+    const dias = Math.round((new Date(B.data + 'T12:00:00') - new Date(A.data + 'T12:00:00')) / 864e5);
+    // página 1
+    header('Reavaliação Postural'); footer();
+    if (seloM) doc.addImage(seloM, 'PNG', W - 92, 196, 80, 80);
+    let y = 34;
+    doc.setFont('helvetica', 'bold'); doc.setFontSize(18); doc.text(pac.nome, M, y);
+    doc.setFont('helvetica', 'normal'); doc.setFontSize(10); doc.setTextColor(...MU);
+    doc.text(`Avaliação de ${fmtDate(B.data)} comparada com ${fmtDate(A.data)}${dias > 0 ? `  ·  intervalo de ${dias} dias` : ''}`, M, y + 6);
+    doc.setTextColor(...INK);
+    y = 48;
+    const box = (x, title, a, b, unit, upGood, dec) => {
+      doc.setDrawColor(220); doc.roundedRect(x, y, 58, 46, 3, 3);
+      doc.setFontSize(10); doc.setTextColor(...MU); doc.text(title, x + 5, y + 8);
+      doc.setFontSize(10); doc.text(`Antes: ${num(a, dec)}${a == null ? '' : unit}`, x + 5, y + 16);
+      doc.setFont('helvetica', 'bold'); doc.setFontSize(24); doc.setTextColor(...INK); doc.text(`${num(b, dec)}${b == null ? '' : unit}`, x + 5, y + 30);
+      const d = delta(a, b, upGood, dec, unit); doc.setFontSize(12); doc.setTextColor(...d.c); doc.text(d.t, x + 5, y + 39);
+      doc.setFont('helvetica', 'normal'); doc.setTextColor(...INK);
+    };
+    box(M, 'Escore postural', sA.score, sB.score, ' pts', true, false);
+    box(M + 62, 'Peso efetivo da cabeça', sA.headKg, sB.headKg, ' kg', false, true);
+    box(M + 124, 'Ângulo craniovertebral', sA.cva, sB.cva, '°', true, true);
+    y = 104;
+    doc.setFont('helvetica', 'bold'); doc.setFontSize(12); doc.text('Evolução por região', M, y); doc.setFont('helvetica', 'normal'); y += 6;
+    for (const [k, n] of Object.entries(REG)) {
+      const a = sA.regs[k], b = sB.regs[k];
+      doc.setFontSize(9.5); doc.text(n, M, y + 3);
+      doc.setFillColor(231, 228, 223); doc.rect(M + 48, y, 80, 2.2, 'F'); doc.rect(M + 48, y + 3.4, 80, 2.2, 'F');
+      const cc = v => v >= 85 ? SC[0] : v >= 70 ? SC[1] : v >= 50 ? SC[2] : SC[3];
+      if (a != null) { doc.setFillColor(...cc(a).map(c => Math.round(c + (255 - c) * 0.55))); doc.rect(M + 48, y, 80 * a / 100, 2.2, 'F'); }
+      if (b != null) { doc.setFillColor(...cc(b)); doc.rect(M + 48, y + 3.4, 80 * b / 100, 2.2, 'F'); }
+      doc.text(`${a ?? '-'}  >  ${b ?? '-'}`, M + 134, y + 4);
+      const d = delta(a, b, true, false); doc.setTextColor(...d.c); doc.setFont('helvetica', 'bold'); doc.text(d.t, W - M, y + 4, {align: 'right'}); doc.setFont('helvetica', 'normal'); doc.setTextColor(...INK);
+      y += 9;
+    }
+    doc.setFontSize(8); doc.setTextColor(...MU); doc.text('Barra clara: antes. Barra forte: depois.', M, y); doc.setTextColor(...INK); y += 8;
+    // principais mudanças
+    const ch = [];
+    for (const v of VIEWS) { const mA = sA.res[v.id]?.M || [], mB = sB.res[v.id]?.M || [];
+      for (const b of mB) { const a = mA.find(m => m.id === b.id); if (!a || b.id === 'peso') continue;
+        const upGood = b.id === 'cva', d = b.val - a.val, better = upGood ? d > 0 : d < 0;
+        if (Math.abs(d) >= 0.5 || a.s !== b.s) ch.push({v: v.name, l: b.label, a, b, d, better, w: Math.abs(a.s - b.s) * 10 + Math.abs(d)}); } }
+    const imp = ch.filter(c => c.better).sort((p, q) => q.w - p.w).slice(0, 6), wor = ch.filter(c => !c.better).sort((p, q) => q.w - p.w).slice(0, 4);
+    const list = (title, arr, col) => {
+      doc.setFont('helvetica', 'bold'); doc.setFontSize(12); doc.text(title, M, y); doc.setFont('helvetica', 'normal'); y += 6; doc.setFontSize(9.5);
+      if (!arr.length) { doc.setTextColor(...MU); doc.text('Nenhuma mudança relevante.', M, y); doc.setTextColor(...INK); y += 7; return; }
+      for (const c of arr) { doc.setFillColor(...col); doc.circle(M + 1.5, y - 1.2, 1.4, 'F');
+        const t = doc.splitTextToSize(`${c.l}: ${f1(c.a.val)} > ${f1(c.b.val)} ${c.b.unit} (${SEVTXT[c.a.s]} > ${SEVTXT[c.b.s]}) · ${c.v}`, W - 2 * M - 6);
+        doc.text(t, M + 5, y); y += 5 * t.length; }
+      y += 3;
+    };
+    list('O que melhorou', imp, OK);
+    list('Pontos de atenção', wor, BAD);
+    if (B.notas) { doc.setFont('helvetica', 'bold'); doc.setFontSize(12); doc.text('Observações do profissional', M, y); y += 6; doc.setFont('helvetica', 'normal'); doc.setFontSize(9.5); const nt = doc.splitTextToSize(B.notas, W - 2 * M); doc.text(nt.slice(0, Math.max(1, Math.floor((276 - y) / 5))), M, y); }
+    // páginas por vista
+    for (const v of VIEWS) {
+      if (!sA.res[v.id] && !sB.res[v.id]) continue;
+      doc.addPage(); header('Reavaliação Postural · ' + pac.nome); footer();
+      y = 32; doc.setFont('helvetica', 'bold'); doc.setFontSize(14); doc.text(v.name, M, y); doc.setFont('helvetica', 'normal');
+      const iw = 86, ih = 118; y += 4;
+      const put = async (ev, pp, x, lbl) => {
+        doc.setFontSize(9); doc.setTextColor(...MU); doc.text(lbl, x, y + 4); doc.setTextColor(...INK);
+        const vd = ev.views[v.id]; if (!vd || !vd.img) { doc.text('Sem foto nesta vista', x, y + 14); return; }
+        const url = await renderAnnotated(v.id, vd, pp, 800, ev.ocultar !== false);
+        let w = iw, h = iw * vd.h / vd.w; if (h > ih) { h = ih; w = ih * vd.w / vd.h; }
+        doc.addImage(url, 'JPEG', x + (iw - w) / 2, y + 6, w, h);
+      };
+      await put(A, pA, M, `Antes · ${fmtDate(A.data)}`);
+      await put(B, pB, M + iw + 10, `Depois · ${fmtDate(B.data)}`);
+      y += ih + 14;
+      doc.setFontSize(8.5); doc.setTextColor(...MU);
+      doc.text('Medida', M, y); doc.text('Antes', 128, y, {align: 'right'}); doc.text('Depois', 162, y, {align: 'right'}); doc.text('Variação', W - M, y, {align: 'right'});
+      doc.setTextColor(...INK); y += 2; doc.setDrawColor(210); doc.line(M, y, W - M, y); y += 4.5;
+      const mA = sA.res[v.id]?.M || [], mB = sB.res[v.id]?.M || [], ids = [...new Set([...mA, ...mB].map(m => m.id))];
+      for (const id of ids) {
+        const a = mA.find(m => m.id === id), b = mB.find(m => m.id === id), r = a || b;
+        if (y > 276) break;
+        doc.setFontSize(8.5); doc.text(doc.splitTextToSize(r.label, 80)[0], M, y);
+        doc.text(a ? `${f1(a.val)} ${a.unit}` : '-', 128, y, {align: 'right'});
+        doc.text(b ? `${f1(b.val)} ${b.unit}` : '-', 162, y, {align: 'right'});
+        const d = a && b ? delta(a.val, b.val, id === 'cva', true) : {t: '-', c: MU};
+        doc.setTextColor(...d.c); doc.setFont('helvetica', 'bold'); doc.text(d.t, W - M, y, {align: 'right'}); doc.setFont('helvetica', 'normal'); doc.setTextColor(...INK);
+        if (b) { doc.setFontSize(7); doc.setTextColor(...SC[b.s]); doc.text(SEVTXT[b.s], 165, y); doc.setTextColor(...INK); }
+        y += 5.2;
+      }
+    }
+    // método
+    doc.addPage(); header('Reavaliação Postural · ' + pac.nome); footer(); y = 34;
+    doc.setFont('helvetica', 'bold'); doc.setFontSize(11); doc.text('Como ler esta comparação', M, y); y += 6; doc.setFont('helvetica', 'normal'); doc.setFontSize(9); doc.setTextColor(...MU);
+    const txt = doc.splitTextToSize('Valores em verde indicam melhora em relação à avaliação anterior e valores em vermelho indicam piora. No ângulo craniovertebral (CVA), quanto maior, melhor; nas demais medidas, quanto menor o desvio, melhor. O peso efetivo da cabeça mostra a carga que a cabeça impõe à coluna cervical: quanto mais a cabeça se projeta para frente, maior a carga. Pequenas diferenças podem vir da posição do paciente ou da foto; por isso as fotos devem ser feitas sempre na mesma distância, altura da câmera e posição dos pés. Esta é uma triagem postural por fotogrametria e não substitui o exame clínico.', W - 2 * M);
+    doc.text(txt, M, y); doc.setTextColor(...INK);
+    await saveFile(`Reavaliacao_${safeName(pac.nome)}_${A.data}_x_${B.data}.pdf`, doc.output('blob'));
+    log(`PDF de comparação gerado (${fmtDate(A.data)} x ${fmtDate(B.data)})`, pac.id);
+    toast('PDF da reavaliação pronto.');
+  } catch (e) { console.warn(e); toast('Não foi possível gerar o PDF: ' + (e.message || 'erro')); }
+  btn.disabled = false; btn.textContent = 'Gerar PDF da reavaliação';
 }
 
 /* ---------- resultado ---------- */
@@ -899,7 +1025,7 @@ async function saveEval(manual) {
 const imgCache = {};
 async function imgData(url) {
   if (imgCache[url]) return imgCache[url];
-  try { const b = await (await fetch(url)).blob(); imgCache[url] = await new Promise((ok, ko) => { const r = new FileReader(); r.onload = () => ok(r.result); r.onerror = ko; r.readAsDataURL(b); }); return imgCache[url]; } catch (e) { return null; }
+  try { const rr = await fetch(url); if (!rr.ok) return null; const b = await rr.blob(); imgCache[url] = await new Promise((ok, ko) => { const r = new FileReader(); r.onload = () => ok(r.result); r.onerror = ko; r.readAsDataURL(b); }); return imgCache[url]; } catch (e) { return null; }
 }
 let jsp = null;
 function loadJsPdf() {

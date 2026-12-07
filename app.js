@@ -10,6 +10,7 @@ const f0 = n => Math.round(n).toLocaleString('pt-BR');
 const today = () => { const d = new Date(); return d.getFullYear() + '-' + String(d.getMonth() + 1).padStart(2, '0') + '-' + String(d.getDate()).padStart(2, '0'); };
 const fmtDate = s => { if (!s) return ''; const [y, m, d] = s.slice(0, 10).split('-'); return `${d}/${m}/${y}`; };
 const app = $('#app'), layer = $('#layer');
+const SITE_URL = 'https://artcoluna-star.github.io/avaliacao-postural/';
 function toast(msg, ms = 3200) { document.querySelectorAll('.toast').forEach(x => x.remove()); const t = document.createElement('div'); t.className = 'toast'; t.textContent = msg; document.body.appendChild(t); setTimeout(() => t.remove(), ms); }
 function confirmBox(msg, okTxt = 'Confirmar') {
   return new Promise(res => {
@@ -49,7 +50,12 @@ const S = {
     if (k.startsWith('img_')) { await sb.storage.from('fotos').remove([k + '.jpg']); return; }
     this.ok(await sb.from('docs').delete().eq('k', k));
   },
-  async logs(pacId) { return this.ok(await sb.from('docs').select('data').eq('t', 'log').eq('lp', pacId)).map(r => r.data); },
+  async logs(pacId) {
+    // registro novo (tabela de auditoria no servidor, só aceita inclusão) + registros antigos guardados nos documentos
+    const novo = await sb.from('auditoria').select('acao,por_email,em').eq('pac_id', pacId).order('em', {ascending: false}).limit(200);
+    const antigo = this.ok(await sb.from('docs').select('data').eq('t', 'log').eq('lp', pacId)).map(r => r.data);
+    return [...(novo.error ? [] : novo.data.map(r => ({acao: r.acao, por: r.por_email, em: r.em}))), ...antigo];
+  },
   async list(t) {
     const out = []; let from = 0;
     for (;;) { const rows = this.ok(await sb.from('docs').select('data').eq('t', t).range(from, from + 999)); out.push(...rows.map(r => r.data)); if (rows.length < 1000) break; from += 1000; }
@@ -78,7 +84,7 @@ function screenLogin(msg) {
   };
   $('#lReset').onclick = async () => {
     const em = $('#lf').email.value.trim(); if (!em) { $('#lMsg').textContent = 'Digite seu e-mail acima e clique de novo.'; return; }
-    await sb.auth.resetPasswordForEmail(em, {redirectTo: location.origin + location.pathname});
+    await sb.auth.resetPasswordForEmail(em, {redirectTo: SITE_URL});
     $('#lMsg').textContent = 'Se o e-mail estiver cadastrado, você vai receber um link para criar uma nova senha.';
   };
 }
@@ -87,8 +93,8 @@ function screenNewPassword() {
   app.innerHTML = `<section class="card login"><img src="logo_cor.png" alt="ArtColuna" style="width:100%;max-width:260px;display:block;margin:0 auto 18px">
    <h2 style="text-align:center">Crie sua senha</h2>
    <form id="nf" class="form" style="grid-template-columns:1fr">
-    <label class="f">Nova senha (mínimo 8 caracteres)<input name="s1" type="password" minlength="8" autocomplete="new-password" required></label>
-    <label class="f">Repita a senha<input name="s2" type="password" minlength="8" autocomplete="new-password" required></label>
+    <label class="f">Nova senha (mínimo 10 caracteres)<input name="s1" type="password" minlength="10" autocomplete="new-password" required></label>
+    <label class="f">Repita a senha<input name="s2" type="password" minlength="10" autocomplete="new-password" required></label>
     <button class="btn pri" type="submit">Salvar senha</button>
     <p class="small muted" id="nMsg" style="margin:0;text-align:center"></p></form></section>`;
   $('#nf').onsubmit = async e => {
@@ -96,6 +102,9 @@ function screenNewPassword() {
     if (fd.get('s1') !== fd.get('s2')) { $('#nMsg').textContent = 'As senhas não conferem.'; return; }
     const r = await sb.auth.updateUser({password: String(fd.get('s1'))});
     if (r.error) { $('#nMsg').textContent = 'Não foi possível salvar: ' + r.error.message; return; }
+    // encerra a sessão em qualquer outro aparelho que estivesse conectado nesta conta
+    try { await sb.auth.signOut({scope: 'others'}); } catch (er) { console.warn(er); }
+    toast('Senha alterada. Por segurança, os outros aparelhos conectados nesta conta foram desconectados.');
     history.replaceState(null, '', location.pathname); start();
   };
 }
@@ -390,11 +399,16 @@ function termSections() {
     ['5. Prazo de guarda', 'Pelo tempo necessário ao acompanhamento do tratamento e ao cumprimento de obrigações legais e regulatórias. Após esse prazo, ou a pedido do titular quando permitido por lei, os dados são eliminados.'],
     ['6. Direitos do titular (art. 18)', `Confirmar a existência do tratamento, acessar, corrigir, solicitar cópia (portabilidade), pedir a eliminação, saber com quem os dados foram compartilhados e revogar este consentimento a qualquer momento, sem prejuízo do que já foi realizado. Solicitações: ${contatoTitular()}.`],
     ['7. Uso de imagem para divulgação', 'As imagens só serão usadas em materiais educativos ou de divulgação se o titular autorizar separadamente, e sempre sem identificação.'],
+    ['8. Pacientes menores de 18 anos', 'Quando o paciente for menor de 18 anos, o consentimento é dado por um dos pais ou pelo responsável legal, que exerce os direitos do titular em nome dele.'],
     ['Declaração', 'Declaro que li este termo, tive a oportunidade de esclarecer minhas dúvidas e manifesto meu consentimento livre, informado e inequívoco para o tratamento dos meus dados pessoais e imagens nas finalidades acima.']
   ];
 }
-const consentValid = p => !!(p && p.lgpd && p.lgpd.aceito && !p.lgpd.revogado);
+const idadeDe = nasc => { if (!nasc || !/^\d{4}-\d{2}-\d{2}$/.test(nasc)) return null; const [y, m, d] = nasc.split('-').map(Number), n = new Date(); let a = n.getFullYear() - y; if (n.getMonth() + 1 < m || (n.getMonth() + 1 === m && n.getDate() < d)) a--; return a; };
+const ehMenor = p => { const a = idadeDe(p && p.nasc); return a != null && a < 18; };
+const consentValid = p => !!(p && p.lgpd && p.lgpd.aceito && !p.lgpd.revogado && (!ehMenor(p) || (p.resp && p.resp.nome && p.lgpd.resp)));
 async function log(acao, pacId) {
+  // grava na auditoria do servidor (data, hora e usuário definidos pelo banco); se a tabela ainda não existir, usa o registro antigo
+  try { const r = await sb.from('auditoria').insert({pac_id: pacId || null, acao}); if (!r.error) return; } catch (e) {}
   try { await S.set('log_' + uid(), {t: 'log', lp: pacId || '', acao, por: S.me || '', em: new Date().toISOString()}); } catch (e) {}
 }
 async function names(ids) {
@@ -614,16 +628,21 @@ function screenPatient(pac) {
     <label class="f">Peso (kg)<input name="peso" type="number" inputmode="decimal" min="20" max="300" value="${esc(p.peso)}"></label>
     <label class="f" style="grid-column:1/-1">Queixa principal / observações<textarea name="obs" rows="3">${esc(p.obs)}</textarea></label>
     <p class="small muted" style="grid-column:1/-1;margin:0">A altura converte pixels em centímetros. O peso ajusta a massa estimada da cabeça (6,9% do peso corporal).</p>
+    <fieldset class="lg" id="respBox" style="grid-column:1/-1;${ehMenor(p) ? '' : 'display:none'}"><legend>Responsável legal (paciente menor de 18 anos)</legend>
+     <label class="f">Nome do responsável<input name="respNome" value="${esc(p.resp?.nome || '')}" autocomplete="off"></label>
+     <label class="f">Vínculo<select name="respPar">${['Mãe', 'Pai', 'Responsável legal ou tutor'].map(v => `<option ${p.resp?.parentesco === v ? 'selected' : ''}>${v}</option>`).join('')}</select></label>
+    </fieldset>
     <fieldset class="lg" style="grid-column:1/-1"><legend>LGPD</legend>
-     ${consentValid(p) ? `<p class="small" style="margin:0">Consentimento registrado em <b>${esc(fmtDT(p.lgpd.em))}</b>.</p>`
-     : `<label class="ck"><input type="checkbox" name="ok"> Paciente assinou o consentimento LGPD (contrato de prestação de serviços).</label>`}
+     ${consentValid(p) ? `<p class="small" style="margin:0">Consentimento registrado em <b>${esc(fmtDT(p.lgpd.em))}</b>${p.lgpd.resp ? ` pelo responsável legal ${esc(p.lgpd.resp)}` : ''}.</p>`
+     : `<label class="ck"><input type="checkbox" name="ok"> <span id="okTxt">${ehMenor(p) ? 'O responsável legal assinou o consentimento LGPD pelo paciente (contrato de prestação de serviços).' : 'Paciente assinou o consentimento LGPD (contrato de prestação de serviços).'}</span></label>`}
     </fieldset>
     <div class="row" style="grid-column:1/-1"><button class="btn pri" type="submit">${pac ? 'Salvar' : 'Salvar e iniciar avaliação'}</button><button class="btn" type="button" id="pCancel">Cancelar</button></div>
    </form></section>`;
 
   $('#pCancel').onclick = () => pac ? screenPatientDetail(pac) : screenHome();
   const nascEl = $('#pf').nasc;
-  nascEl.oninput = () => { const v = nascEl.value.replace(/\D/g, '').slice(0, 8); nascEl.value = v.length > 4 ? `${v.slice(0, 2)}/${v.slice(2, 4)}/${v.slice(4)}` : v.length > 2 ? `${v.slice(0, 2)}/${v.slice(2)}` : v; nascEl.setCustomValidity(''); };
+  nascEl.oninput = () => { const v = nascEl.value.replace(/\D/g, '').slice(0, 8); nascEl.value = v.length > 4 ? `${v.slice(0, 2)}/${v.slice(2, 4)}/${v.slice(4)}` : v.length > 2 ? `${v.slice(0, 2)}/${v.slice(2)}` : v; nascEl.setCustomValidity(''); updResp(); };
+  const updResp = () => { const m = nascEl.value.match(/^(\d{2})\/(\d{2})\/(\d{4})$/), menor = !!m && ehMenor({nasc: `${m[3]}-${m[2]}-${m[1]}`}); $('#respBox').style.display = menor ? '' : 'none'; if ($('#okTxt')) $('#okTxt').textContent = menor ? 'O responsável legal assinou o consentimento LGPD pelo paciente (contrato de prestação de serviços).' : 'Paciente assinou o consentimento LGPD (contrato de prestação de serviços).'; };
   $('#pf').onsubmit = async e => {
     e.preventDefault(); const fd = new FormData(e.target);
     const nv = String(fd.get('nasc') || '').trim();
@@ -634,13 +653,15 @@ function screenPatient(pac) {
     }
     for (const k of ['nome', 'nasc', 'sexo', 'altura', 'peso', 'obs']) p[k] = String(fd.get(k) || '').trim();
     let novoTermo = false;
+    const menor = ehMenor(p);
+    if (menor) { const rn = String(fd.get('respNome') || '').trim(); if (!rn) { toast('Paciente menor de 18 anos: informe o nome do responsável legal.'); e.target.respNome.focus(); return; } p.resp = {nome: rn, parentesco: String(fd.get('respPar') || '')}; }
     if (!consentValid(p)) {
-      if (fd.get('ok')) { p.lgpd = {aceito: true, origem: 'contrato', em: new Date().toISOString(), por: S.me || ''}; novoTermo = true; }
+      if (fd.get('ok')) { p.lgpd = {aceito: true, origem: 'contrato', em: new Date().toISOString(), por: S.me || '', ...(menor ? {resp: p.resp.nome, vinculo: p.resp.parentesco} : {})}; novoTermo = true; }
       else if (!pac) { toast('Confirme que o paciente assinou o consentimento LGPD no contrato.'); return; }
     }
     try { await S.set('pac_' + p.id, p); } catch (er) { toast('Não foi possível salvar o paciente.'); return; }
     log(pac ? 'Cadastro alterado' : 'Paciente cadastrado', p.id);
-    if (novoTermo) log('Consentimento LGPD confirmado (contrato)', p.id);
+    if (novoTermo) log(menor ? `Consentimento LGPD confirmado pelo responsável legal (${p.resp.parentesco})` : 'Consentimento LGPD confirmado (contrato)', p.id);
     state.pac = p;
     if (pac) screenPatientDetail(p); else { state.ev = newEval(p); state.view = 'ant'; screenEval(); }
   };
@@ -721,16 +742,13 @@ function screenEval() {
   if (vd && !vd.img) { $('#stage').innerHTML = '<div class="drop"><p>A foto desta vista foi arquivada no Google Drive.<br>As medidas continuam salvas, mas os pontos não podem ser ajustados.</p></div>'; $('#side').innerHTML = metricsTable(compute(state.view, vd, pacOf(ev)).M); return; }
   if (!vd) drawDrop(); else drawEditor();
 }
-function silhouette(kind) {
-  const lat = kind === 'lat';
-  return `<svg viewBox="0 0 120 170" aria-hidden="true" fill="none" stroke="#e8e6e2" stroke-width="2.5" stroke-linecap="round">
-   ${lat ? '<circle cx="62" cy="18" r="11"/><path d="M60 30 L58 80 L60 120 L62 160 M58 40 L64 75"/><path d="M50 162 H74"/>'
-         : '<circle cx="60" cy="18" r="11"/><path d="M60 30 V95 M40 40 H80 M40 40 L34 92 M80 40 L86 92 M50 95 H70 M50 95 L48 160 M70 95 L72 160"/>'}
-   <line x1="${lat ? 64 : 60}" y1="2" x2="${lat ? 64 : 60}" y2="168" stroke="#d4ad5c" stroke-dasharray="5 4" stroke-width="1.5"/></svg>`;
+function silhouette(kind, viewId) {
+  const src = {ant: 'boneco_frente.png', post: 'boneco_costas.png', latD: 'boneco_lado_d.png', latE: 'boneco_lado.png'}[viewId] || 'boneco_frente.png';
+  return `<div style="position:relative;height:230px;display:flex;justify-content:center" aria-hidden="true"><img class="holo" src="${src}" alt="" style="height:230px;width:auto"><span style="position:absolute;left:50%;top:-6px;bottom:-6px;border-left:1.5px dashed rgba(212,173,92,.95);z-index:1"></span></div>`;
 }
 function drawDrop() {
   const v = VBY[state.view];
-  $('#stage').innerHTML = `<div class="drop">${silhouette(v.kind)}<div><b>${v.name}</b><p style="margin:.3em 0 0;max-width:340px">${v.hint}</p></div>
+  $('#stage').innerHTML = `<div class="drop">${silhouette(v.kind, v.id)}<div><b>${v.name}</b><p style="margin:.3em 0 0;max-width:340px">${v.hint}</p></div>
    <div class="row" style="justify-content:center"><label class="btn pri">Tirar foto<input type="file" accept="image/*" capture="environment" hidden id="fCam"></label><label class="btn" style="background:transparent;color:#fff">Escolher da galeria<input type="file" accept="image/*" hidden id="fGal"></label></div></div>`;
   $('#side').innerHTML = `<h3>Como fotografar</h3><ul class="small" style="padding-left:18px;margin:0">
    <li>Câmera na altura do umbigo, a 2,5 a 3 m, celular na vertical e nivelado (de preferência em tripé).</li>
@@ -1056,14 +1074,13 @@ function ring(v, col) {
 }
 function headFig(kg, mass) {
   const fac = kg / mass, ang = Math.min(60, Math.max(0, (fac - 1) / 4.45 * 60)), c = fac < 1.6 ? 'var(--ok)' : fac < 2.6 ? 'var(--amb)' : fac < 3.6 ? 'var(--org)' : 'var(--red)';
+  const k = 0.5, px = 70, py = 190, ix = px - 105 * k, iy = py - 300 * k, iw = 225 * k, ih = 309 * k;
+  const ex0 = ix + 138 * k, ey0 = iy + 108 * k, a = ang / DEG, ex = px + (ex0 - px) * Math.cos(a) - (ey0 - py) * Math.sin(a), ey = py + (ex0 - px) * Math.sin(a) + (ey0 - py) * Math.cos(a);
   return `<svg class="headfig" viewBox="0 0 300 200" role="img" aria-label="Peso efetivo da cabeça ${f1(kg)} quilos">
-   <line x1="70" y1="190" x2="70" y2="20" stroke="var(--blue)" stroke-dasharray="5 5" stroke-width="1.5"/>
-   <g transform="rotate(${ang} 70 150)">
-    <path d="M62 190 L62 120 Q60 100 70 96 L78 96 L78 190Z" fill="var(--soft)" stroke="currentColor" stroke-opacity=".35"/>
-    <path d="M70 100 C40 96 34 60 48 40 C62 18 100 16 112 40 C118 52 118 60 122 66 L128 76 L120 80 L120 90 C118 100 104 102 96 100 L90 112 L70 112Z" fill="var(--panel)" stroke="currentColor" stroke-width="2.5"/>
-    <circle cx="74" cy="66" r="4" fill="var(--red)"/>
-   </g>
-   <path d="M${70 + Math.sin(ang / DEG) * 60} 40 v48" stroke="${c}" stroke-width="4" marker-end="url(#ah)"/>
+   <line x1="${px}" y1="196" x2="${px}" y2="10" stroke="#c9ab6e" stroke-dasharray="5 5" stroke-width="1.5"/>
+   <g transform="rotate(${ang} ${px} ${py})"><image class="holo-h" href="boneco_cabeca.png" x="${ix}" y="${iy}" width="${iw}" height="${ih}"/></g>
+   <circle cx="${ex}" cy="${ey}" r="4" fill="var(--red)" stroke="#fff" stroke-width="1.5"/>
+   <path d="M${ex} ${Math.max(6, ey - 70)} v${Math.min(52, ey - 18)}" stroke="${c}" stroke-width="4" marker-end="url(#ah)"/>
    <defs><marker id="ah" viewBox="0 0 10 10" refX="5" refY="5" markerWidth="5" markerHeight="5" orient="auto"><path d="M0 0 L10 5 L0 10z" fill="${c}"/></marker></defs>
    <text x="292" y="92" text-anchor="end" font-size="46" font-weight="700" fill="${c}">${f1(kg)}</text><text x="292" y="118" text-anchor="end" font-size="16" fill="currentColor">kg na cervical</text>
    <text x="292" y="142" text-anchor="end" font-size="14" fill="currentColor" opacity=".65">${f1(fac)}× o peso da cabeça</text></svg>`;
@@ -1508,6 +1525,23 @@ sb.auth.onAuthStateChange(ev => { if (ev === 'PASSWORD_RECOVERY') screenNewPassw
 if (/type=(invite|recovery)/.test(location.hash)) { setTimeout(() => sb.auth.getSession().then(r => r.data.session ? screenNewPassword() : screenLogin('Link expirado. Peça um novo convite.')), 600); }
 else start();
 $('#navOut').onclick = async () => { await sb.auth.signOut(); screenLogin('Você saiu.'); };
+// saída automática por inatividade: aviso aos 30 minutos parados, saída 1 minuto depois se ninguém responder
+(() => {
+  const LIMITE = 30 * 60 * 1000, AVISO = 60 * 1000; let ultimo = Date.now(), avisando = false;
+  const mexeu = () => { if (!avisando) ultimo = Date.now(); };
+  for (const ev of ['pointerdown', 'keydown', 'touchstart', 'wheel', 'scroll']) addEventListener(ev, mexeu, {passive: true, capture: true});
+  setInterval(async () => {
+    if (!started || avisando || Date.now() - ultimo < LIMITE) return;
+    avisando = true; const box = document.createElement('div'); document.body.appendChild(box);
+    box.innerHTML = `<div class="modal" style="z-index:10000"><div class="card" style="max-width:420px"><h3 style="margin-top:0">Você ainda está aí?</h3><p class="small">Por segurança, o app vai sair desta conta em <b id="idleS">60</b> segundos por falta de uso.${state.dirty ? ' Há uma avaliação com alterações não salvas.' : ''}</p><div class="row" style="justify-content:flex-end"><button class="btn pri" id="idleOk">Continuar conectado</button></div></div></div>`;
+    const fim = Date.now() + AVISO;
+    const t = setInterval(async () => {
+      const r = Math.max(0, Math.ceil((fim - Date.now()) / 1000)); const el = box.querySelector('#idleS'); if (el) el.textContent = r;
+      if (r <= 0) { clearInterval(t); avisando = false; box.remove(); layer.innerHTML = ''; started = false; try { await sb.auth.signOut(); } catch (e) {} screenLogin('Você saiu por inatividade. Entre de novo para continuar.'); }
+    }, 1000);
+    box.querySelector('#idleOk').onclick = () => { clearInterval(t); avisando = false; ultimo = Date.now(); box.remove(); };
+  }, 30 * 1000);
+})();
 setTimeout(() => getPose().catch(() => {}), 2500);
 window.__test = {compute, summarize, fromLandmarks, hansFactor, state, S, detect, screenEval, screenResult, VIEWS, templatePts, screenPlan, screenLib, sugestao, achados};
 }

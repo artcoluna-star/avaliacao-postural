@@ -1019,7 +1019,7 @@ async function screenResult() {
   const lats = ['latD', 'latE'].filter(k => sum.res[k]);
   const mass = headMass(pac), kg = sum.headKg;
   app.innerHTML = `<div class="row" style="justify-content:space-between;margin-bottom:12px"><div><h1 style="margin:0">${esc(state.pac.nome)}</h1><span class="muted">Avaliação de ${esc(fmtDate(ev.data))}</span></div>
-   <div class="row">${prev ? '<button class="btn" id="rCmp">Comparar com anterior</button>' : ''}<button class="btn" id="rEdit">Ajustar pontos</button><button class="btn" id="rSave">Salvar</button><button class="btn pri" id="rPdf">Gerar PDF</button></div></div>
+   <div class="row">${prev ? '<button class="btn" id="rCmp">Comparar com anterior</button>' : ''}<button class="btn" id="rEdit">Ajustar pontos</button><button class="btn" id="rSave">Salvar</button><button class="btn" id="rPlan">Plano de exercícios${ev.plano && ev.plano.itens && ev.plano.itens.length ? ' (' + ev.plano.itens.length + ')' : ''}</button><button class="btn pri" id="rPdf">Gerar PDF</button></div></div>
    <section class="hero">
     <div class="card"><h3>Escore postural</h3>${ring(sum.score, col)}<p style="text-align:center;margin:.4em 0 0;font-weight:700;color:${col}">${esc(cls)}</p>
      ${prev?.sum?.score != null && sum.score != null ? `<p class="small muted" style="text-align:center;margin:0">${delta(sum.score - prev.sum.score, ' pts', true)} em relação a ${esc(fmtDate(prev.data))}</p>` : ''}</div>
@@ -1038,6 +1038,7 @@ async function screenResult() {
   $('#rSave').onclick = () => saveEval(true);
   if ($('#rCmp')) $('#rCmp').onclick = async () => { if (state.dirty) await saveEval(false); const all = (await S.list('ava')).filter(e => e.pacId === ev.pacId); screenCompare(state.pac, all, prev.id, ev.id); };
   $('#rPdf').onclick = () => makePdf(sum, prev);
+  $('#rPlan').onclick = async () => { if (state.dirty) await saveEval(false); screenPlan(sum); };
   const vr = $('#vr'); let html = '';
   for (const v of VIEWS) if (sum.res[v.id]) html += `<section class="card" style="margin-top:16px"><h2>${v.name}</h2><div class="vres"><img id="im_${v.id}" alt="Foto ${v.name} com marcações"><div>${metricsTable(sum.res[v.id].M)}${sum.res[v.id].extra ? headBox(sum.res[v.id].extra) : ''}</div></div></section>`;
   vr.innerHTML = html;
@@ -1085,6 +1086,7 @@ async function saveEval(manual) {
   const ev = state.ev, pac = pacOf(ev), sum = summarize(ev, pac);
   const doc = {t: 'ava', id: ev.id, pacId: ev.pacId, data: ev.data, altura: ev.altura, peso: ev.peso, notas: ev.notas || '', ocultar: ev.ocultar !== false, views: {},
     ...(ev.arquivadoEm ? {arquivadoEm: ev.arquivadoEm} : {}),
+    ...(ev.plano ? {plano: ev.plano} : {}),
     sum: {score: sum.score, regs: sum.regs, headKg: sum.headKg != null ? Math.round(sum.headKg * 10) / 10 : null, cva: sum.cva != null ? Math.round(sum.cva * 10) / 10 : null}};
   try {
     for (const v of VIEWS) {
@@ -1231,16 +1233,267 @@ async function makePdf(sum, prev) {
     doc.setFont('helvetica', 'bold'); doc.setFontSize(11); doc.text('Método', M, y); y += 6; doc.setFont('helvetica', 'normal'); doc.setFontSize(8.5); doc.setTextColor(...MU);
     const meth = doc.splitTextToSize('Fotogrametria em quatro vistas com marcação assistida por inteligência artificial e ajuste manual pelo profissional. Escala obtida pela altura do paciente. Ângulo craniovertebral (CVA) entre a horizontal que passa por C7 e a linha C7 ao trago; valores abaixo de 50° indicam anteriorização da cabeça. Peso efetivo da cabeça pelo modelo de Hansraj (2014), usando como flexão equivalente a diferença entre 55° e o CVA; massa da cabeça estimada em 6,9% do peso corporal. Escore de 0 a 100 ponderado por região. Esta é uma triagem postural e não substitui o exame clínico.', W - 2 * M);
     doc.text(meth, M, y); doc.setTextColor(...INK);
+    if (ev.plano && ev.plano.itens && ev.plano.itens.length) await drawPlanPages(doc, header, footer, ev, P, sum);
     const blob = doc.output('blob'), fname = `Avaliacao_Postural_${safeName(P.nome)}_${ev.data}.pdf`;
     if (await saveFile(fname, blob)) { toast('PDF pronto.'); log('Relatório PDF gerado (' + fmtDate(ev.data) + ')', ev.pacId); }
   } catch (e) { console.warn(e); toast('Não foi possível gerar o PDF: ' + (e.message || 'erro')); }
   btn.disabled = false; btn.textContent = 'Gerar PDF';
 }
 
+
+/* ================= plano e biblioteca de exercícios ================= */
+async function pdfFrameAC(doc) {
+  const W = 210, M = 14, BL = [113, 147, 114], GD = [184, 149, 92], INK = [31, 42, 33], MU = [95, 107, 96];
+  const logoB = await imgData('logo_branca.png');
+  const header = t => {
+    doc.setFillColor(...BL); doc.rect(0, 0, W, 22, 'F'); doc.setFillColor(...GD); doc.rect(0, 22, W, 0.9, 'F');
+    if (logoB) doc.addImage(logoB, 'PNG', M, 4.2, 42, 42 * 181 / 560); else { doc.setTextColor(255); doc.setFont('helvetica', 'bold'); doc.setFontSize(15); doc.text('ArtColuna', M, 13); }
+    doc.setTextColor(255); doc.setFont('helvetica', 'normal'); doc.setFontSize(10); doc.text(t, W - M, 13.5, {align: 'right'}); doc.setTextColor(...INK);
+  };
+  const footer = () => {
+    doc.setFontSize(7); doc.setTextColor(...MU);
+    doc.text(`${CLINICA.razao} · CNPJ ${CLINICA.cnpj} · ${CLINICA.fone} · ${CLINICA.site}`, W / 2, 282, {align: 'center'});
+    doc.text(CLINICA.end, W / 2, 285.5, {align: 'center'}); doc.setTextColor(...INK);
+  };
+  return {header, footer};
+}
+// ilustrações disponíveis (arquivos ex/<chave>_m.jpg e ex/<chave>_f.jpg). Rodada 1 em avaliação pela Andressa.
+const EX_RODADA1 = ['e02', 'e03', 'e04', 'e05', 'e08', 'e09', 'e10', 'e11', 'e12', 'e13'];
+const AV_IMG = Object.fromEntries(['retracao', 'peitoral', 'remada', 'ponte', ...EX_RODADA1].map(k => [k, 1]));
+const AC_COR = '#719372';
+const hexRgb = h => { const m = String(h || AC_COR).replace('#', ''); return [0, 2, 4].map(i => parseInt(m.slice(i, i + 2), 16) || 0); };
+const rgb2hsv = (r, g, b) => { r /= 255; g /= 255; b /= 255; const mx = Math.max(r, g, b), mn = Math.min(r, g, b), d = mx - mn; let h = 0; if (d) { h = mx === r ? ((g - b) / d) % 6 : mx === g ? (b - r) / d + 2 : (r - g) / d + 4; h *= 60; if (h < 0) h += 360; } return [h, mx ? d / mx : 0, mx]; };
+const hsv2rgb = (h, s, v) => { const c = v * s, x = c * (1 - Math.abs((h / 60) % 2 - 1)), m = v - c; const [r, g, b] = h < 60 ? [c, x, 0] : h < 120 ? [x, c, 0] : h < 180 ? [0, c, x] : h < 240 ? [0, x, c] : h < 300 ? [x, 0, c] : [c, 0, x]; return [(r + m) * 255, (g + m) * 255, (b + m) * 255]; };
+function avatarColor(hex) {
+  const [r, g, b] = hexRgb(hex); let [h, s, v] = rgb2hsv(r, g, b);
+  if (v > .72 && s > .15) v = .55; if (s < .15 && v > .6) { v = .35; }
+  if (s > .85) s = .78;
+  const o = hsv2rgb(h, s, v).map(x => Math.round(x).toString(16).padStart(2, '0')).join('');
+  return ('#' + o).toLowerCase() === hex.toLowerCase() ? hex.toLowerCase() : '#' + o;
+}
+const avCache = {};
+async function recolored(key, sex, hex) {
+  const ck = key + sex + hex; if (avCache[ck]) return avCache[ck];
+  const img = await loadImg(`ex/${key}_${sex}.jpg`);
+  const c = document.createElement('canvas'); c.width = img.width; c.height = img.height;
+  const x = c.getContext('2d'); x.drawImage(img, 0, 0);
+  const id = x.getImageData(0, 0, c.width, c.height), p = id.data, n = p.length / 4, mask = new Float32Array(n), hsv = new Float32Array(n * 3);
+  let vs = 0, vn = 0;
+  for (let i = 0; i < n; i++) { const [h, s, v] = rgb2hsv(p[i * 4], p[i * 4 + 1], p[i * 4 + 2]); hsv[i * 3] = h; hsv[i * 3 + 1] = s; hsv[i * 3 + 2] = v; if (h > 190 && h < 260 && s > .24 && v < .79) { mask[i] = 1; vs += v; vn++; } }
+  const W = c.width, sm = new Float32Array(n);
+  for (let yy = 1; yy < c.height - 1; yy++) for (let xx = 1; xx < W - 1; xx++) { const i = yy * W + xx; sm[i] = (mask[i] * 4 + mask[i - 1] + mask[i + 1] + mask[i - W] + mask[i + W]) / 8; }
+  const vm = vn ? vs / vn : .3, [tr, tg, tb] = hexRgb(avatarColor(hex)), [th, ts, tv] = rgb2hsv(tr, tg, tb);
+  for (let i = 0; i < n; i++) { const m = sm[i]; if (m <= 0) continue; const v = Math.min(1, hsv[i * 3 + 2] * tv / vm); const [r, g, b] = hsv2rgb(th, ts, v); p[i * 4] = p[i * 4] * (1 - m) + r * m; p[i * 4 + 1] = p[i * 4 + 1] * (1 - m) + g * m; p[i * 4 + 2] = p[i * 4 + 2] * (1 - m) + b * m; }
+  x.putImageData(id, 0, 0); avCache[ck] = c; return c;
+}
+function placeholder(name) {
+  const c = document.createElement('canvas'); c.width = 400; c.height = 300; const x = c.getContext('2d');
+  x.fillStyle = '#f4f5f7'; x.fillRect(0, 0, 400, 300); x.strokeStyle = '#dfe3e8'; x.strokeRect(1, 1, 398, 298);
+  x.fillStyle = '#c6cdd6'; x.beginPath(); x.arc(200, 105, 22, 0, 7); x.fill(); x.fillRect(182, 135, 36, 70);
+  x.fillStyle = '#8b95a3'; x.font = '600 17px Inter, Arial'; x.textAlign = 'center'; x.fillText('Ilustração em produção', 200, 245);
+  return c;
+}
+async function exCanvas(ex, sex) {
+  if (ex.foto) return loadImg(ex.foto);
+  if (ex.img && AV_IMG[ex.img]) { try { return await recolored(ex.img, sex === 'F' ? 'f' : 'm', AC_COR); } catch (e) {} }
+  return placeholder(ex.nome);
+}
+
+/* ================= biblioteca de exercícios ================= */
+const GRP = {cab: 'Cabeça anteriorizada', ret: 'Retificação da lordose cervical', incl: 'Inclinação lateral da cabeça', prot: 'Ombros protrusos', elev: 'Ombro elevado de um lado', cif: 'Hipercifose torácica', tronco: 'Desvio lateral do tronco', antev: 'Anteversão pélvica / hiperlordose', retrov: 'Retroversão pélvica / retificação lombar', obl: 'Quadril elevado de um lado', valgo: 'Joelho valgo', varo: 'Joelho varo', recurv: 'Hiperextensão de joelho', pe: 'Pé pronado / calcâneo valgo'};
+const REGIAO = {cab: 'Cervical', ret: 'Cervical', incl: 'Cervical', prot: 'Ombros', elev: 'Ombros', cif: 'Tronco', tronco: 'Tronco', antev: 'Pelve', retrov: 'Pelve', obl: 'Pelve', valgo: 'Membros inferiores', varo: 'Membros inferiores', recurv: 'Membros inferiores', pe: 'Membros inferiores'};
+const EXL = [
+ ['e01', 'cab', 'Retração cervical', 'Olhe à frente e deslize o queixo para trás até a orelha ficar alinhada sobre o ombro, sem inclinar a cabeça. Segure e solte.', '10 repetições · segure 5 s', '2 a 3x ao dia', 'Não deve provocar dor ou formigamento no braço.', 'retracao'],
+ ['e02', 'cab', 'Flexão crânio-cervical deitado', 'Deitado de barriga para cima, joelhos dobrados. Faça um leve "sim" com a cabeça, encostando a nuca no apoio, sem tirar a cabeça do chão.', '10 repetições · segure 10 s', '1x ao dia', 'Movimento pequeno, sem força na frente do pescoço.'],
+ ['e03', 'cab', 'Alongamento suboccipital', 'Sentado, faça a retração do queixo e leve levemente o queixo em direção ao peito, com as mãos apoiando atrás da cabeça, sem puxar forte.', '3 x 30 s', '1x ao dia', 'Sem pressão excessiva das mãos.'],
+ ['e04', 'ret', 'Extensão cervical com retração', 'Faça a retração do queixo e, mantendo, olhe devagar para cima até onde for confortável. Volte ao centro.', '8 a 10 repetições', '2x ao dia', 'Evite se houver tontura ou dor que irradia para o braço.'],
+ ['e05', 'ret', 'Toalha enrolada sob a cervical', 'Deitado de barriga para cima, com uma toalha enrolada fina sob a curva do pescoço. Respire relaxado.', '5 a 10 min', '1x ao dia', 'Pare se houver desconforto.'],
+ ['e06', 'prot', 'Alongamento de peitoral no batente', 'Apoie o antebraço no batente da porta, cotovelo na altura do ombro. Dê um passo à frente até sentir alongar o peito.', '3 x 30 s cada lado', '1x ao dia', 'Reduza a altura do braço se incomodar o ombro.', 'peitoral'],
+ ['e07', 'prot', 'Remada com elástico', 'Elástico preso à frente. Puxe os cotovelos para trás aproximando as escápulas, sem subir os ombros.', '3 x 12 a 15', '3x por semana', 'Mantenha o pescoço relaxado.', 'remada'],
+ ['e08', 'prot', 'Abertura com elástico', 'Segure o elástico à frente na altura do peito e abra os braços para os lados, juntando as escápulas.', '3 x 12 a 15', '3x por semana', 'Não arqueie a lombar.'],
+ ['e09', 'prot', 'Y-T-W deitado de bruços', 'Deitado de bruços, testa apoiada. Eleve os braços formando as letras Y, T e W, com polegares para cima.', '2 x 8 de cada letra', '3x por semana', 'Movimento lento, sem elevar a cabeça.'],
+ ['e10', 'cif', 'Extensão torácica no rolo', 'Rolo de espuma atravessado no meio das costas, mãos apoiando a cabeça. Estenda sobre o rolo e volte, mudando a altura do rolo.', '2 x 10, em 3 alturas', '3x por semana', 'Não use na lombar; evite em osteoporose sem liberação.'],
+ ['e11', 'cif', 'Rotação torácica (livro aberto)', 'Deitado de lado, joelhos dobrados a 90°. Abra o braço de cima para trás acompanhando com o olhar.', '10 repetições cada lado', '1x ao dia', 'Joelhos ficam juntos no chão.'],
+ ['e12', 'cif', 'Gato e camelo', 'Em quatro apoios, arredonde e depois afunde as costas devagar, com foco no meio das costas.', '10 repetições lentas', '1x ao dia', 'Amplitude sem dor.'],
+ ['e13', 'cif', 'Extensão de tronco de bruços', 'De bruços, braços ao lado do corpo. Eleve levemente o peito e os braços, juntando as escápulas, olhando para o chão.', '3 x 8 · segure 3 s', '3x por semana', 'Não eleve a cabeça além da linha do tronco.'],
+ ['e14', 'elev', 'Alongamento de trapézio superior', 'Sentado, segure o assento com a mão do lado elevado. Incline a cabeça para o lado oposto, orelha em direção ao ombro.', '3 x 30 s do lado elevado', '1x ao dia', 'Sem forçar com a mão na cabeça.'],
+ ['e15', 'elev', 'Depressão escapular', 'Sentado com as mãos no assento, empurre para baixo afastando os ombros das orelhas, sem dobrar os cotovelos.', '3 x 10 · segure 5 s', '1x ao dia', 'Movimento curto e controlado.'],
+ ['e16', 'elev', 'Alongamento do elevador da escápula', 'Gire a cabeça 45° para o lado oposto e olhe para a axila, com leve ajuda da mão.', '3 x 30 s do lado elevado', '1x ao dia', 'Sem dor irradiada.'],
+ ['e17', 'incl', 'Alongamento dos escalenos', 'Mão no peito do lado a alongar, incline a cabeça para o lado oposto e olhe levemente para cima.', '3 x 30 s', '1x ao dia', 'Pare se houver formigamento no braço.'],
+ ['e18', 'incl', 'Correção no espelho', 'Em frente ao espelho, alinhe a cabeça no centro e mantenha, primeiro olhando e depois de olhos fechados.', '5 x 20 s', 'ao longo do dia', ''],
+ ['e19', 'antev', 'Ponte de glúteo', 'Deitado, joelhos dobrados. Eleve o quadril contraindo os glúteos, sem arquear a lombar.', '3 x 12 · segure 2 s', '3x por semana', 'A força vem do glúteo, não da lombar.', 'ponte'],
+ ['e20', 'antev', 'Retroversão pélvica deitado', 'Deitado com joelhos dobrados, encoste a lombar no chão girando a pelve para trás. Solte devagar.', '2 x 12', '1x ao dia', ''],
+ ['e21', 'antev', 'Alongamento de flexores do quadril', 'Ajoelhado com uma perna à frente, contraia o glúteo de trás e leve o quadril à frente, sem arquear a lombar.', '3 x 30 s cada lado', '1x ao dia', 'Use almofada sob o joelho.'],
+ ['e22', 'antev', 'Prancha frontal', 'Apoio nos antebraços e pontas dos pés (ou joelhos), corpo alinhado, abdômen firme.', '3 x 20 a 40 s', '3x por semana', 'Não deixe o quadril cair; comece nos joelhos.'],
+ ['e23', 'antev', 'Dead bug', 'Deitado, braços para cima e quadris e joelhos a 90°. Estenda braço e perna opostos mantendo a lombar no chão.', '3 x 8 cada lado', '3x por semana', 'A lombar não descola do chão.'],
+ ['e24', 'retrov', 'Alongamento de isquiotibiais', 'Deitado, eleve a perna esticada com a ajuda de uma faixa ou toalha até sentir alongar atrás da coxa.', '3 x 30 s cada perna', '1x ao dia', 'Sem dor ou formigamento irradiado.'],
+ ['e25', 'retrov', 'Anteversão pélvica em quatro apoios', 'Em quatro apoios, afunde suavemente a lombar levando o cóccix para cima, e volte ao neutro.', '2 x 12', '1x ao dia', 'Amplitude confortável.'],
+ ['e26', 'retrov', 'Extensão lombar de bruços (meia esfinge)', 'Deitado de bruços, apoie os antebraços e eleve o tronco, deixando o quadril no chão.', '3 x 30 s', '1x ao dia', 'Evite se houver dor ao estender a coluna.'],
+ ['e27', 'obl', 'Alongamento do quadrado lombar', 'Em pé, cruze a perna do lado elevado por trás e incline o tronco para o lado oposto com o braço acima da cabeça.', '3 x 30 s', '1x ao dia', 'Avaliar diferença real de comprimento das pernas antes.'],
+ ['e28', 'obl', 'Abdução de quadril deitado de lado', 'Deitado de lado, perna de baixo dobrada. Eleve a perna de cima esticada, levemente para trás, sem girar o quadril.', '3 x 12 cada lado', '3x por semana', ''],
+ ['e29', 'obl', 'Elevação da pelve em degrau', 'Em pé sobre um degrau com uma perna, baixe e eleve o lado livre da pelve, sem dobrar o joelho.', '2 x 12 cada lado', '3x por semana', 'Segure em um apoio.'],
+ ['e30', 'valgo', 'Concha com elástico', 'Deitado de lado, joelhos dobrados, elástico acima dos joelhos. Abra o joelho de cima mantendo os pés juntos.', '3 x 15 cada lado', '3x por semana', 'Não gire o quadril para trás.'],
+ ['e31', 'valgo', 'Agachamento com elástico nos joelhos', 'Elástico acima dos joelhos, agache empurrando os joelhos para fora, alinhados com o segundo dedo.', '3 x 10', '3x por semana', 'Amplitude sem dor; use uma cadeira como referência.'],
+ ['e32', 'valgo', 'Caminhada lateral com elástico', 'Elástico nos tornozelos ou acima dos joelhos, semiagachado, dê passos laterais mantendo a tensão.', '3 x 10 passos para cada lado', '3x por semana', ''],
+ ['e33', 'varo', 'Adutores com bola', 'Deitado com joelhos dobrados e uma bola entre os joelhos. Aperte a bola e solte.', '3 x 12 · segure 3 s', '3x por semana', ''],
+ ['e34', 'varo', 'Alongamento do trato iliotibial', 'Em pé, cruze a perna a alongar por trás e incline o tronco para o lado oposto.', '3 x 30 s cada lado', '1x ao dia', ''],
+ ['e35', 'recurv', 'Ponte com uma perna', 'Deitado com um joelho dobrado e a outra perna estendida no ar, eleve o quadril.', '3 x 8 cada lado', '3x por semana', 'Mantenha a pelve nivelada.'],
+ ['e36', 'recurv', 'Apoio em uma perna com joelho destravado', 'Fique em uma perna com o joelho levemente dobrado, sem travar para trás.', '3 x 30 s cada perna', '1x ao dia', 'Segure em um apoio no início.'],
+ ['e37', 'pe', 'Exercício do pé curto', 'Sentado, pé apoiado. Encurte o pé puxando a base do dedão em direção ao calcanhar, sem dobrar os dedos.', '3 x 10 · segure 5 s', '1x ao dia', ''],
+ ['e38', 'pe', 'Elevação de calcanhar com bola', 'Em pé, uma bola pequena entre os tornozelos. Suba na ponta dos pés apertando a bola.', '3 x 12', '3x por semana', 'Segure em um apoio.'],
+ ['e39', 'pe', 'Pegar toalha com os dedos', 'Sentado, puxe uma toalha no chão em sua direção usando só os dedos do pé.', '3 x 1 min', '1x ao dia', ''],
+ ['e40', 'tronco', 'Inclinação lateral com bastão', 'Em pé, bastão acima da cabeça, incline o tronco para o lado oposto ao encurtamento.', '3 x 30 s', '1x ao dia', ''],
+ ['e41', 'tronco', 'Prancha lateral', 'Apoio no antebraço e na lateral dos pés (ou joelhos), corpo alinhado.', '3 x 15 a 30 s cada lado', '3x por semana', 'Comece com os joelhos apoiados.'],
+ ['e42', 'tronco', 'Bird dog (quatro apoios)', 'Em quatro apoios, estenda braço e perna opostos mantendo o tronco estável.', '3 x 8 cada lado', '3x por semana', 'Não gire a pelve.']
+].map(([id, g, nome, como, dose, freq, cuidado, img]) => ({id, g, nome, como, dose, freq, cuidado, img: img || (EX_RODADA1.includes(id) ? id : null)}));
+let EXC = [];
+async function loadExc() { try { EXC = await S.list('exc'); } catch (e) { EXC = []; } }
+const allEx = () => [...EXL, ...EXC];
+const exById = id => allEx().find(e => e.id === id);
+function achados(sum) {
+  const g = new Set();
+  for (const vid in sum.res) for (const m of sum.res[vid].M) {
+    if (m.s < 1) continue; const t = m.txt || '';
+    if (m.id === 'cva' || m.id === 'fhp') g.add('cab');
+    else if (m.id === 'cabIncl' || m.id === 'cabDesv') g.add('incl');
+    else if (m.id === 'omIncl') g.add('elev');
+    else if (m.id === 'omAnt' && /anterior/i.test(t)) g.add('prot');
+    else if (m.id === 'troIncl' && /frente/i.test(t)) g.add('cif');
+    else if (m.id === 'troDesv') g.add('tronco');
+    else if (m.id === 'pelIncl' || m.id === 'pelDesv') g.add('obl');
+    else if (m.id === 'pelPrumo') g.add(/anterior/i.test(t) ? 'antev' : 'retrov');
+    else if (/^jo[DE]$/.test(m.id)) g.add(/valgo/i.test(t) ? 'valgo' : 'varo');
+    else if (m.id === 'joSag' && /hiper/i.test(t)) g.add('recurv');
+    else if (/^ca[DE]$/.test(m.id) && /valgo/i.test(t)) g.add('pe');
+  }
+  return [...g];
+}
+function sugestao(sum) {
+  const ORD = ['cab', 'prot', 'cif', 'antev', 'retrov', 'ret', 'elev', 'incl', 'tronco', 'obl', 'valgo', 'varo', 'recurv', 'pe'];
+  const gs = achados(sum).sort((a, b) => ORD.indexOf(a) - ORD.indexOf(b)), out = [];
+  for (const g of gs) for (const e of EXL.filter(e => e.g === g).sort((x, y) => (y.img ? 1 : 0) - (x.img ? 1 : 0)).slice(0, 2)) if (out.length < 8) out.push({id: e.id, dose: e.dose, freq: e.freq, origem: 's'});
+  return out;
+}
+function exModal(onSave) {
+  layer.innerHTML = `<div class="modal"><div class="card" style="max-width:560px"><h2>Novo exercício da clínica</h2><form id="xf" class="form" style="grid-template-columns:1fr 1fr">
+   <label class="f" style="grid-column:1/-1">Nome *<input name="nome" required></label>
+   <label class="f" style="grid-column:1/-1">Achado relacionado<select name="g">${Object.entries(GRP).map(([k, n]) => `<option value="${k}">${esc(n)}</option>`).join('')}</select></label>
+   <label class="f" style="grid-column:1/-1">Como fazer *<textarea name="como" rows="3" required></textarea></label>
+   <label class="f">Séries / tempo<input name="dose" placeholder="3 x 12"></label><label class="f">Frequência<input name="freq" placeholder="3x por semana"></label>
+   <label class="f" style="grid-column:1/-1">Cuidado<input name="cuidado"></label>
+   <label class="f" style="grid-column:1/-1">Foto ou ilustração (opcional)<input name="foto" type="file" accept="image/*"></label></form>
+   <div class="row" style="justify-content:flex-end;margin-top:12px"><button class="btn" id="xNo">Cancelar</button><button class="btn pri" id="xOk">Salvar na biblioteca</button></div></div></div>`;
+  $('#xNo').onclick = () => { layer.innerHTML = ''; };
+  $('#xOk').onclick = async () => {
+    const f = $('#xf'), fd = new FormData(f); if (!fd.get('nome').trim() || !fd.get('como').trim()) { toast('Preencha nome e como fazer.'); return; }
+    const e = {t: 'exc', id: 'c_' + uid(), nome: fd.get('nome').trim(), g: fd.get('g'), como: fd.get('como').trim(), dose: fd.get('dose').trim(), freq: fd.get('freq').trim(), cuidado: fd.get('cuidado').trim(), img: null, proprio: true};
+    const file = f.foto.files[0]; if (file) { const c = await fileToCanvas(file, 700); e.foto = c.toDataURL('image/jpeg', .82); }
+    try { await S.set('exc_' + e.id, e); EXC.push(e); layer.innerHTML = ''; toast('Exercício salvo na biblioteca da clínica.'); onSave && onSave(e); } catch (er) { toast('Não foi possível salvar: ' + er.message); }
+  };
+}
+async function screenPlan(sum) {
+  await loadExc();
+  const ev = state.ev, pac = state.pac;
+  if (!ev.plano || !ev.plano.itens) ev.plano = {itens: sugestao(sum), gerado: new Date().toISOString()};
+  let sex = ev.plano.sexo || (pac.sexo === 'F' ? 'F' : 'M'), filt = 'Todos';
+  const gs = achados(sum);
+  const draw = async () => {
+    const it = ev.plano.itens;
+    app.innerHTML = `<div class="row" style="justify-content:space-between;margin-bottom:12px"><div><h1 style="margin:0">Plano de exercícios</h1><span class="muted">${esc(pac.nome)} · avaliação de ${esc(fmtDate(ev.data))}</span></div>
+     <div class="row"><button class="btn" id="pBack">Voltar ao resultado</button><button class="btn" id="pSave">Salvar plano</button><button class="btn pri" id="pPdf">PDF do plano</button></div></div>
+     <div class="chips" style="margin-bottom:12px">${gs.length ? gs.map(g => `<span class="pill">${esc(GRP[g])}</span>`).join('') : '<span class="muted small">Nenhum achado relevante: adicione exercícios pela biblioteca.</span>'}</div>
+     <div class="plan"><section><div class="row" style="justify-content:space-between;margin-bottom:8px"><span class="small muted">${it.length} exercício(s). Use ↑ ↓ para ordenar e ✕ para remover deste paciente.</span>
+       <label class="f" style="flex-direction:row;display:flex;align-items:center;gap:8px"><span class="small">Avatar</span><select id="pSex" style="min-height:36px"><option value="M" ${sex === 'M' ? 'selected' : ''}>Masculino</option><option value="F" ${sex === 'F' ? 'selected' : ''}>Feminino</option></select></label></div>
+      <div class="list" id="pItems">${it.map((p, i) => { const e = exById(p.id); if (!e) return ''; return `<div class="exi"><canvas data-i="${i}" width="220" height="164"></canvas><div class="tx"><div class="nm">${esc(e.nome)}</div><div class="small muted">${esc(GRP[e.g] || '')} · <span class="tg ${p.origem === 's' ? 's' : 'a'}">${p.origem === 's' ? 'Sugerido pela análise' : 'Adicionado pelo profissional'}</span></div>
+        <div class="dz"><input data-k="dose" data-i="${i}" value="${esc(p.dose)}" aria-label="Séries ou tempo"><input data-k="freq" data-i="${i}" value="${esc(p.freq)}" aria-label="Frequência"></div></div>
+        <div class="ctl"><button data-up="${i}" title="Subir" ${i ? '' : 'disabled'}>↑</button><button data-dn="${i}" title="Descer" ${i < it.length - 1 ? '' : 'disabled'}>↓</button><button class="x" data-rm="${i}" title="Remover">✕</button></div></div>`; }).join('') || '<p class="muted">Nenhum exercício no plano.</p>'}</div></section>
+      <aside class="card"><h3>Biblioteca de exercícios</h3><input id="pQ" type="search" placeholder="Buscar exercício…" style="width:100%;min-height:40px;border:1px solid var(--line);border-radius:10px;padding:6px 10px;background:var(--bg)">
+       <div class="chips" style="margin:10px 0">${['Todos', 'Cervical', 'Ombros', 'Tronco', 'Pelve', 'Membros inferiores', 'Da clínica'].map(f => `<button class="chip" data-f="${f}" aria-pressed="${f === filt}">${f}</button>`).join('')}</div>
+       <div class="lib" id="pLib"></div><button class="btn" id="pNew" style="width:100%;margin-top:12px">+ Criar exercício da clínica</button></aside></div>`;
+    for (const cv of app.querySelectorAll('#pItems canvas')) { const p = it[+cv.dataset.i], e = exById(p.id); exCanvas(e, sex).then(im => { const x = cv.getContext('2d'); x.fillStyle = '#fff'; x.fillRect(0, 0, cv.width, cv.height); const k = Math.min(cv.width / im.width, cv.height / im.height); x.drawImage(im, (cv.width - im.width * k) / 2, (cv.height - im.height * k) / 2, im.width * k, im.height * k); }); }
+    for (const inp of app.querySelectorAll('#pItems input')) inp.oninput = () => { it[+inp.dataset.i][inp.dataset.k] = inp.value; state.dirty = true; };
+    for (const b of app.querySelectorAll('[data-up]')) b.onclick = () => { const i = +b.dataset.up; [it[i - 1], it[i]] = [it[i], it[i - 1]]; state.dirty = true; draw(); };
+    for (const b of app.querySelectorAll('[data-dn]')) b.onclick = () => { const i = +b.dataset.dn; [it[i + 1], it[i]] = [it[i], it[i + 1]]; state.dirty = true; draw(); };
+    for (const b of app.querySelectorAll('[data-rm]')) b.onclick = () => { it.splice(+b.dataset.rm, 1); state.dirty = true; draw(); };
+    for (const b of app.querySelectorAll('[data-f]')) b.onclick = () => { filt = b.dataset.f; draw(); };
+    $('#pSex').onchange = e => { sex = e.target.value; ev.plano.sexo = sex; state.dirty = true; draw(); };
+    const lib = () => { const q = $('#pQ').value.trim().toLowerCase(); const ls = allEx().filter(e => (filt === 'Todos' || (filt === 'Da clínica' ? e.proprio : REGIAO[e.g] === filt)) && (!q || e.nome.toLowerCase().includes(q) || (GRP[e.g] || '').toLowerCase().includes(q)));
+      $('#pLib').innerHTML = ls.map(e => { const on = it.some(p => p.id === e.id); return `<div class="lb"><div><b>${esc(e.nome)}</b><span>${esc(GRP[e.g] || '')}${e.proprio ? ' · da clínica' : ''}${e.img || e.foto ? '' : ' · sem ilustração'}</span></div><button class="btn" style="min-height:34px;padding:4px 10px" data-add="${esc(e.id)}" ${on ? 'disabled' : ''}>${on ? 'No plano' : '+ Adicionar'}</button></div>`; }).join('') || '<p class="muted small">Nada encontrado.</p>';
+      for (const b of app.querySelectorAll('[data-add]')) b.onclick = () => { const e = exById(b.dataset.add); it.push({id: e.id, dose: e.dose, freq: e.freq, origem: 'a'}); state.dirty = true; draw(); }; };
+    $('#pQ').oninput = lib; lib();
+    $('#pNew').onclick = () => exModal(e => { it.push({id: e.id, dose: e.dose, freq: e.freq, origem: 'a'}); state.dirty = true; draw(); });
+    $('#pBack').onclick = async () => { if (state.dirty) await saveEval(false); screenResult(); };
+    $('#pSave').onclick = () => saveEval(true);
+    $('#pPdf').onclick = () => makePlanPdf(sum);
+  };
+  draw();
+}
+async function drawPlanPages(doc, header, footer, ev, P, sum) {
+  const W = 210, M = 14, INK = [31, 42, 33], MU = [95, 107, 96], GD = [113, 147, 114];
+  const sex = ev.plano.sexo || (P.sexo === 'F' ? 'F' : 'M');
+  await loadExc();
+  const itens = ev.plano.itens.map(p => ({p, e: exById(p.id)})).filter(x => x.e);
+  let y = 0, n = 0;
+  const newPage = () => {
+    doc.addPage(); header('Plano de exercícios · ' + P.nome); footer(); y = 32;
+    if (!n) { const gs = achados(sum); doc.setFont('helvetica', 'bold'); doc.setFontSize(15); doc.text('Seus exercícios', M, y); doc.setFont('helvetica', 'normal'); doc.setFontSize(9); doc.setTextColor(...MU);
+      doc.text(doc.splitTextToSize(`Avaliação de ${fmtDate(ev.data)}${gs.length ? ' · Achados trabalhados: ' + gs.map(g => GRP[g]).join(', ') : ''}`, W - 2 * M), M, y + 6); doc.setTextColor(...INK); y += 16; }
+  };
+  newPage();
+  for (const {p, e} of itens) {
+    const h = 50; if (y + h > 274) newPage();
+    n++;
+    doc.setDrawColor(223, 227, 232); doc.roundedRect(M, y, W - 2 * M, h - 4, 3, 3);
+    doc.setFillColor(...GD); doc.rect(M, y + 5, 0.8, h - 14, 'F');
+    try { const cv = await exCanvas(e, sex); const c = document.createElement('canvas'); c.width = 400; c.height = 300; const x = c.getContext('2d'); x.fillStyle = '#fff'; x.fillRect(0, 0, 400, 300); const k = Math.min(400 / cv.width, 300 / cv.height); x.drawImage(cv, (400 - cv.width * k) / 2, (300 - cv.height * k) / 2, cv.width * k, cv.height * k); doc.addImage(c.toDataURL('image/jpeg', .85), 'JPEG', M + 3, y + 3, 53, 39.75); } catch (er) {}
+    const tx = M + 60, tw = W - M - tx - 4;
+    doc.setFont('helvetica', 'normal'); doc.setFontSize(12); doc.setTextColor(...GD); doc.text(String(n).padStart(2, '0'), tx, y + 8);
+    doc.setFont('helvetica', 'bold'); doc.setTextColor(...INK); doc.text(e.nome, tx + 8, y + 8);
+    doc.setFont('helvetica', 'normal'); doc.setFontSize(8); doc.setTextColor(...MU); doc.text(GRP[e.g] || '', tx + 8, y + 12.5); doc.setTextColor(...INK);
+    doc.setFontSize(9); const t = doc.splitTextToSize(e.como, tw); doc.text(t.slice(0, 4), tx, y + 18.5);
+    let yy = y + 18.5 + 4 * Math.min(4, t.length) + 1.5;
+    doc.setFont('helvetica', 'bold'); doc.setFontSize(8.5); const dz = [p.dose, p.freq].filter(Boolean).join('  ·  '); doc.text(dz, tx, yy);
+    if (e.cuidado) { doc.setFont('helvetica', 'normal'); doc.setTextColor(86, 122, 89); doc.text(doc.splitTextToSize('Cuidado: ' + e.cuidado, tw).slice(0, 2), tx, yy + 4.5); doc.setTextColor(...INK); }
+    y += h;
+  }
+  if (y + 18 > 274) newPage();
+  doc.setFont('helvetica', 'bold'); doc.setFontSize(9.5); doc.text('Marque os dias que fez:', M, y + 6);
+  for (let i = 0; i < 7; i++) { doc.setDrawColor(198, 205, 214); doc.roundedRect(M + 44 + i * 9, y + 1.5, 7, 7, 1.5, 1.5); doc.setFont('helvetica', 'normal'); doc.setFontSize(7); doc.setTextColor(...MU); doc.text('STQQSSD'[i], M + 47.5 + i * 9, y + 6.2, {align: 'center'}); }
+  doc.setTextColor(...MU); doc.setFontSize(8); doc.text('Plano aprovado pelo profissional responsável. Pare e avise a clínica se sentir dor.', M, y + 15); doc.setTextColor(...INK);
+}
+async function makePlanPdf(sum) {
+  const btn = $('#pPdf'); btn.disabled = true; btn.textContent = 'Gerando…';
+  try {
+    if (state.dirty) await saveEval(false);
+    const {jsPDF} = await loadJsPdf(); const doc = new jsPDF({unit: 'mm', format: 'a4'});
+    const {header, footer} = await pdfFrameAC(doc), ev = state.ev, P = state.pac;
+    await drawPlanPages(doc, header, footer, ev, P, sum);
+    doc.deletePage(1);
+    const blob = doc.output('blob'), fname = `Plano_Exercicios_${safeName(P.nome)}_${ev.data}.pdf`;
+    if (await saveFile(fname, blob)) { toast('PDF do plano pronto.'); log('Plano de exercícios gerado (' + fmtDate(ev.data) + ')', ev.pacId); }
+  } catch (e) { console.warn(e); toast('Não foi possível gerar o PDF: ' + (e.message || 'erro')); }
+  btn.disabled = false; btn.textContent = 'PDF do plano';
+}
+async function screenLib() {
+  await loadExc(); let filt = 'Todos';
+  const draw = () => {
+    const ls = allEx().filter(e => filt === 'Todos' || (filt === 'Da clínica' ? e.proprio : REGIAO[e.g] === filt));
+    app.innerHTML = `<div class="row" style="justify-content:space-between;margin-bottom:12px"><div><h1 style="margin:0">Biblioteca de exercícios</h1><span class="muted">${EXL.length} exercícios da biblioteca e ${EXC.length} criados pela clínica</span></div><button class="btn pri" id="lNew">+ Criar exercício da clínica</button></div>
+     <div class="chips" style="margin-bottom:12px">${['Todos', 'Cervical', 'Ombros', 'Tronco', 'Pelve', 'Membros inferiores', 'Da clínica'].map(f => `<button class="chip" data-f="${f}" aria-pressed="${f === filt}">${f}</button>`).join('')}</div>
+     <div class="list">${ls.map(e => `<div class="exi"><canvas data-id="${esc(e.id)}" width="220" height="164"></canvas><div class="tx"><div class="nm">${esc(e.nome)}</div><div class="small muted">${esc(GRP[e.g] || '')}${e.proprio ? ' · <span class="tg a">Da clínica</span>' : ''}</div><p class="small" style="margin:6px 0 0">${esc(e.como)}</p><p class="small muted" style="margin:4px 0 0">${esc([e.dose, e.freq].filter(Boolean).join(' · '))}${e.cuidado ? ' · Cuidado: ' + esc(e.cuidado) : ''}</p></div>${e.proprio ? `<div class="ctl"><button class="x" data-del="${esc(e.id)}" title="Excluir">✕</button></div>` : ''}</div>`).join('')}</div>`;
+    for (const cv of app.querySelectorAll('canvas[data-id]')) exCanvas(exById(cv.dataset.id), 'M').then(im => { const x = cv.getContext('2d'); x.fillStyle = '#fff'; x.fillRect(0, 0, cv.width, cv.height); const k = Math.min(cv.width / im.width, cv.height / im.height); x.drawImage(im, (cv.width - im.width * k) / 2, (cv.height - im.height * k) / 2, im.width * k, im.height * k); });
+    for (const b of app.querySelectorAll('[data-f]')) b.onclick = () => { filt = b.dataset.f; draw(); };
+    for (const b of app.querySelectorAll('[data-del]')) b.onclick = async () => { if (!await confirmBox('Excluir este exercício da biblioteca da clínica?', 'Excluir')) return; await S.del('exc_' + b.dataset.del); EXC = EXC.filter(e => e.id !== b.dataset.del); draw(); };
+    $('#lNew').onclick = () => exModal(() => draw());
+  };
+  draw();
+}
+
 /* ================= início ================= */
 $('#navHome').onclick = () => screenHome();
 $('#navNew').onclick = () => screenPatient(null);
 $('#navLgpd').onclick = () => screenLgpd();
+$('#navLib').onclick = () => screenLib();
 window.addEventListener('beforeunload', e => { if (state.dirty) { e.preventDefault(); } });
 let started = false;
 async function start() {
@@ -1256,5 +1509,5 @@ if (/type=(invite|recovery)/.test(location.hash)) { setTimeout(() => sb.auth.get
 else start();
 $('#navOut').onclick = async () => { await sb.auth.signOut(); screenLogin('Você saiu.'); };
 setTimeout(() => getPose().catch(() => {}), 2500);
-window.__test = {compute, summarize, fromLandmarks, hansFactor, state, S, detect, screenEval, screenResult, VIEWS};
+window.__test = {compute, summarize, fromLandmarks, hansFactor, state, S, detect, screenEval, screenResult, VIEWS, templatePts, screenPlan, screenLib, sugestao, achados};
 }
